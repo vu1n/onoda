@@ -432,13 +432,22 @@ def test_bundle_round_trip_offline_tamper_refusal_and_reanalysis_diff(tmp_path, 
     monkeypatch.setattr(socket, "socket", _no_network)
     monkeypatch.setattr(socket, "create_connection", _no_network)
 
-    # Passing an agent-capable store as evaluator_store fails closed (kills M02).
+    # Passing an agent-capable store or identical directory as evaluator_store fails closed.
     mixed_store = Store(
         tmp_path / "mixed", clock=LogicalClock(), allowed_visibility=("agent", "evaluator")
     )
     with pytest.raises(VisibilityError, match="evaluator visibility only"):
         import_bundle(
             bundle, Store(tmp_path / "tmp-a", clock=LogicalClock()), evaluator_store=mixed_store
+        )
+    same_dir = tmp_path / "same-dir"
+    with pytest.raises(VisibilityError, match="distinct directories"):
+        import_bundle(
+            bundle,
+            Store(same_dir, clock=LogicalClock()),
+            evaluator_store=Store(
+                same_dir, clock=LogicalClock(), allowed_visibility=("evaluator",)
+            ),
         )
 
     fresh_agent = Store(tmp_path / "fresh-agent", clock=LogicalClock())
@@ -539,16 +548,21 @@ def test_fork_before_disputed_decision_invalidates_downstream_and_round_trips(tm
     assert replay_run(store, "parent-disputed")["external_calls"] == 0
     assert replay_run(store, "child-corrected")["external_calls"] == 0
 
-    # Verify ForkDeclaration record on disk records invalidated invocations (kills M05).
+    # Verify ForkDeclaration visibility_cut and fork.created exclude post-cut invocations.
     decl = store.get_record("fork", forked["fork_declaration_digest"])
     assert isinstance(decl, ForkDeclaration)
-    assert decl.invalidated == forked["invalidated_invocations"]
-    assert parent["decision_invocation"] in decl.invalidated
-    assert parent["summary_invocation"] in decl.invalidated
+    assert decl.visibility_cut == forked["visibility_cut"]
+    fork_ev = next(e for e in store.events("child-corrected") if e.type == "fork.created")
+    assert parent["decision_invocation"] in fork_ev.payload["excluded_post_cut_invocations"]
+    assert parent["summary_invocation"] in fork_ev.payload["excluded_post_cut_invocations"]
+    assert "invalidated_artifacts" not in fork_ev.payload
 
-    # Child frontier contains no duplicate job receipts.
+    # Child frontier contains no duplicate job receipts and isolates variant/mode.
     final_cp = store.checkpoint(forked["final_checkpoint"])
     assert len(final_cp.frontier) == len(set(final_cp.frontier)) == 3
+    child_run = store.run_record("child-corrected")
+    assert child_run.config["mode"] == "vte-audit-fork"
+    assert child_run.config["variant"] == "S1-audit-fork"
 
     child_view = RunView(store, "child-corrected")
     assert not child_view.can_see(parent["claim_digest"])
@@ -562,19 +576,45 @@ def test_fork_before_disputed_decision_invalidates_downstream_and_round_trips(tm
     assert forked["evaluation"].metrics["accurate"] == "1"
 
     # Cross-stage verification: fork_vte_run -> export_bundle -> import_bundle -> replay / RunView.
+    # Invalidated post-cut parent claim and line_references must be absent from bundle & imp_agent.
     fork_bundle = tmp_path / "fork.bundle"
-    export_bundle(
+    fork_manifest = export_bundle(
         store, ["child-corrected"], fork_bundle, profile="evaluator", evaluator_store=ev_store
     )
+    bundle_paths = {e["path"] for e in fork_manifest["inventory"]}
+    for forbidden_digest in (parent["claim_digest"], parent["line_references_digest"]):
+        hexpart = forbidden_digest.split(":", 1)[1]
+        assert f"objects/sha256/{hexpart[:2]}/{hexpart[2:]}" not in bundle_paths
     imp_agent = Store(tmp_path / "imp-agent", clock=LogicalClock())
     imp_eval = Store(tmp_path / "imp-eval", clock=LogicalClock(), allowed_visibility=("evaluator",))
     imp_rep = import_bundle(fork_bundle, imp_agent, evaluator_store=imp_eval)
     assert imp_rep.exact_replay is True
     assert imp_rep.ancestors == {"parent-disputed": forked["visibility_cut"]["parent-disputed"]}
+    assert not imp_agent.has_object(parent["claim_digest"])
+    assert not imp_agent.has_object(parent["line_references_digest"])
     assert replay_run(imp_agent, "child-corrected")["external_calls"] == 0
     imp_view = RunView(imp_agent, "child-corrected")
     assert imp_view.can_see(sha256_digest(jobs["j0001"][1]))
     assert not imp_view.can_see(parent["claim_digest"])
+
+    # Chained fork from the child's post-carry pre_decision_checkpoint carries all jobs cleanly.
+    grandchild = fork_vte_run(
+        store,
+        ev_store,
+        "child-corrected",
+        forked["pre_decision_checkpoint"],
+        new_run_id="grandchild-corrected",
+        case=case,
+        new_claim=corrected,
+        intervention={
+            "kind": "decision-policy-change",
+            "from_policy": "corrected-citation-a",
+            "to_policy": "chained-check",
+        },
+        reason="Verify chained fork from post-carry checkpoint",
+    )
+    assert grandchild["evaluation"].assignments["claim.01"] == "supported"
+    assert grandchild["evaluation"].metrics["accurate"] == "1"
 
     # Operation taxonomy explicitly distinguishes all 5 operations (kills M06).
     ops = summarize_operations(
@@ -640,11 +680,11 @@ def test_fork_refuses_fault_plan_and_never_forges_unexecuted_cache_hit(tmp_path)
             reason="should fail",
         )
 
-    # Unexecuted parent job (executed_here=False, cache_hit=False) must NOT become cache_hit=True.
+    # Unexecuted parent job (including non-bool truthy string "false") must stay unexecuted.
     j1_inv = parent["job_invocations"]["j0001"]
     rec_path = store.root / "records" / "invocation" / f"{j1_inv}.json"
     inv_data = json.loads(rec_path.read_bytes())
-    inv_data["metadata"]["executed_here"] = False
+    inv_data["metadata"]["executed_here"] = "false"
     inv_data["metadata"]["cache_hit"] = False
     rec_path.write_bytes(canonical_bytes(inv_data))
 
@@ -698,10 +738,13 @@ def test_huddles_packet_dedup_crash_recovery_reviewer_vs_project_gate(tmp_path):
     assert packet["dry_run"] is True
     assert packet["reviewer_action"]["can_reviewer_promote"] is False
 
-    # Protected leak checks catch sha256, escaped raw ref_bytes string, AND parsed ref dict.
+    # Protected leak checks catch sha256, bare uppercase hex, ASCII-escaped JSON, and parsed dict.
+    ref_hex_upper = case.manifest.references.sha256.split(":", 1)[1].upper()
     for leaked_objective, leaked_summary in [
         (f"Leaked {case.manifest.references.sha256}", {}),
+        (f"Leaked {ref_hex_upper}", {}),
         (f"Leaked {ref_bytes.decode()}", {}),
+        (f"Leaked {json.dumps(ref_dict, ensure_ascii=True)}", {}),
         ("Leaked parsed dict", {"raw_refs": ref_dict}),
     ]:
         with pytest.raises(VisibilityError):
@@ -720,6 +763,14 @@ def test_huddles_packet_dedup_crash_recovery_reviewer_vs_project_gate(tmp_path):
 
     with pytest.raises(CapabilityError):
         LocalMockHuddles(room="https://huddles.example.com/room/1")
+    with pytest.raises(CapabilityError):
+        LocalMockHuddles(room="HTTPS://huddles.example.com/room/1")
+
+    # Deliver refuses pre-forged non-pending reviewer_action status.
+    forged_pkt = json.loads(canonical_bytes(packet))
+    forged_pkt["reviewer_action"]["status"] = "accept_audit"
+    with pytest.raises(IntegrityError, match="canonical pending"):
+        LocalMockHuddles().deliver(forged_pkt)
 
     room_dir = tmp_path / "huddles-room"
     outbox_ack = tmp_path / "outbox-ack.json"
@@ -823,7 +874,7 @@ def test_huddles_packet_dedup_crash_recovery_reviewer_vs_project_gate(tmp_path):
     )
     assert promoted.promoted is True and promoted.decision == "promote"
 
-    # Subsequent reject invalidates stale accept_audit decision.
+    # Subsequent reject invalidates stale accept_audit, AND A-B-A re-accept still rejects old seq!
     restarted.record_reviewer_action(real_dd, reviewer="alice", action="reject", note="Found issue")
     stored_after_reject = restarted.get_packet(real_dd)
     assert stored_after_reject is not None
@@ -836,6 +887,51 @@ def test_huddles_packet_dedup_crash_recovery_reviewer_vs_project_gate(tmp_path):
     )
     assert stale.promoted is False and stale.decision == "reject"
     assert "stale_reviewer_decision" in stale.reasons
+
+    re_accepted = restarted.record_reviewer_action(
+        real_dd, reviewer="bob", action="accept_audit", note="Re-verified"
+    )
+    stored_aba = restarted.get_packet(real_dd)
+    assert stored_aba is not None
+    aba_stale = ProjectGate.evaluate_promotion(
+        packet=stored_aba,
+        reviewer_decision=real_accepted,
+        false_accepts=0,
+        false_success_claims=0,
+        controlled_comparison_complete=True,
+    )
+    assert aba_stale.promoted is False and aba_stale.decision == "reject"
+    assert "stale_reviewer_decision" in aba_stale.reasons
+    aba_fresh = ProjectGate.evaluate_promotion(
+        packet=stored_aba,
+        reviewer_decision=re_accepted,
+        false_accepts=0,
+        false_success_claims=0,
+        controlled_comparison_complete=True,
+    )
+    assert aba_fresh.promoted is True and aba_fresh.decision == "promote"
+
+    # Fail closed when synthetic key is omitted from packet.
+    no_synth = {k: v for k, v in stored_aba.items() if k != "synthetic"}
+    held_missing_synth = ProjectGate.evaluate_promotion(
+        packet=no_synth,
+        reviewer_decision=re_accepted,
+        false_accepts=0,
+        false_success_claims=0,
+        controlled_comparison_complete=True,
+    )
+    assert held_missing_synth.promoted is False and held_missing_synth.decision == "hold"
+    assert "synthetic_fixture_cannot_promote" in held_missing_synth.reasons
+
+    # Tampered persisted room state file fails closed on reload.
+    state_file = room_dir / "huddles_mock_room.json"
+    tampered_state = json.loads(state_file.read_bytes())
+    tampered_state["actions"][real_dd].append(
+        {"action_seq": 4, "reviewer": "mallory", "action": "promote", "note": "", "promoted": True}
+    )
+    state_file.write_bytes(canonical_bytes(tampered_state))
+    with pytest.raises(IntegrityError, match="invalid persisted reviewer action"):
+        LocalMockHuddles(state_dir=room_dir, protected_needles=protected)
 
 
 def test_cli_import_evaluator_store_and_vte_reanalyze_and_dry_run_script(tmp_path, capsys):

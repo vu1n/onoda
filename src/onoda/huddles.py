@@ -10,16 +10,18 @@ Offline and local-only:
   `duplicate_ignored` even after a reviewer has recorded an action; conflicting
   delivery payloads fail closed.
 - Reviewer actions (`request_evidence`, `reject`, `accept_audit`) append to the
-  action log and project the latest status on read (subsequent actions supersede
-  earlier ones; reviewers never promote; only `ProjectGate` may promote).
-- Protected reference material is refused if it ever appears in a packet in raw,
-  JSON-escaped, or canonicalized JSON form.
+  action log with a 1-based `action_seq` and project the latest status + seq on
+  read (reviewers never promote; only `ProjectGate` may promote, bound to the
+  exact `dedupe_digest` and latest `action_seq`).
+- Protected reference material is refused if it appears in raw, ASCII/UTF-8
+  JSON-escaped, canonicalized JSON, or bare/uppercase hex digest form.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,6 +38,7 @@ _REVIEWER_ACTIONS: dict[str, ReviewerAction] = {
     "accept_audit": "accept_audit",
 }
 REVIEWER_ACTIONS: tuple[ReviewerAction, ...] = tuple(_REVIEWER_ACTIONS.values())
+_HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 class SimulatedCrashError(OnodaError):
@@ -44,8 +47,15 @@ class SimulatedCrashError(OnodaError):
 
 def packet_dedupe(run_id: str, evaluator_revision: str, gate: str) -> dict[str, str]:
     """Deterministic deduplication identity on `(run_id, evaluator_revision, gate)`."""
-    if not (run_id.strip() and evaluator_revision.strip() and gate.strip()):
-        raise IntegrityError("run_id, evaluator_revision, and gate must be non-empty")
+    if not (
+        isinstance(run_id, str)
+        and isinstance(evaluator_revision, str)
+        and isinstance(gate, str)
+        and run_id.strip()
+        and evaluator_revision.strip()
+        and gate.strip()
+    ):
+        raise IntegrityError("run_id, evaluator_revision, and gate must be non-empty strings")
     key = f"{run_id}|{evaluator_revision}|{gate}"
     digest = digest_of({"run_id": run_id, "evaluator_revision": evaluator_revision, "gate": gate})
     return {
@@ -57,19 +67,33 @@ def packet_dedupe(run_id: str, evaluator_revision: str, gate: str) -> dict[str, 
     }
 
 
+def _add_unique(out: list[bytes], item: bytes) -> None:
+    if item and item not in out:
+        out.append(item)
+
+
 def _needle_variants(needle: bytes | str) -> list[bytes]:
-    """Raw, JSON-escaped string, and canonicalized-JSON variants of a protected needle."""
+    """Raw, UTF-8/ASCII JSON-escaped, canonical-JSON, and bare-hex digest variants."""
     raw = needle.encode("utf-8") if isinstance(needle, str) else needle
     if not raw:
         return []
-    variants = [raw]
+    variants: list[bytes] = []
+    _add_unique(variants, raw)
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
         return variants
-    escaped = json.dumps(text, ensure_ascii=False).encode("utf-8")[1:-1]
-    if escaped and escaped not in variants:
-        variants.append(escaped)
+
+    for ensure_ascii in (False, True):
+        escaped = json.dumps(text, ensure_ascii=ensure_ascii).encode("utf-8")[1:-1]
+        _add_unique(variants, escaped)
+
+    # Bare and uppercase hex variants for sha256 digests.
+    maybe_hex = text[7:] if text.startswith("sha256:") else text
+    if _HEX64.match(maybe_hex):
+        _add_unique(variants, maybe_hex.lower().encode("utf-8"))
+        _add_unique(variants, maybe_hex.upper().encode("utf-8"))
+
     try:
         parsed = json.loads(text)
     except ValueError:
@@ -79,18 +103,47 @@ def _needle_variants(needle: bytes | str) -> list[bytes]:
             canon = canonical_bytes(parsed)
         except Exception:
             canon = None
-        if canon and canon not in variants:
-            variants.append(canon)
-        # Also catch individual reference rows/labels if a VteReferences JSON blob is supplied.
+        if canon:
+            _add_unique(variants, canon)
+            canon_text = canon.decode("utf-8")
+            for ensure_ascii in (False, True):
+                _add_unique(
+                    variants,
+                    json.dumps(canon_text, ensure_ascii=ensure_ascii).encode("utf-8")[1:-1],
+                )
+        # Catch individual reference rows, labels, and energy_ev pairs from VteReferences JSON.
         if isinstance(parsed, dict) and isinstance(parsed.get("rows"), list):
             for row in parsed["rows"]:
-                if isinstance(row, dict):
-                    label = row.get("label")
-                    if isinstance(label, str) and len(label) >= 4:
-                        lb = label.encode("utf-8")
-                        if lb not in variants:
-                            variants.append(lb)
+                if not isinstance(row, dict):
+                    continue
+                label = row.get("label")
+                if isinstance(label, str) and len(label) >= 4:
+                    _add_unique(variants, label.encode("utf-8"))
+                    _add_unique(
+                        variants, json.dumps(label, ensure_ascii=True).encode("utf-8")[1:-1]
+                    )
+                energy = row.get("energy_ev")
+                if isinstance(energy, str) and energy:
+                    _add_unique(variants, f'"energy_ev":"{energy}"'.encode())
     return variants
+
+
+def _leaf_strings(value: Any) -> list[bytes]:
+    out: list[bytes] = []
+
+    def walk(item: Any) -> None:
+        if isinstance(item, str):
+            out.append(item.encode("utf-8"))
+        elif isinstance(item, dict):
+            for k, v in item.items():
+                walk(k)
+                walk(v)
+        elif isinstance(item, list):
+            for v in item:
+                walk(v)
+
+    walk(value)
+    return out
 
 
 # review packets never carry protected references or credentials (evaluator-isolation)
@@ -99,12 +152,48 @@ def check_packet_leaks(
 ) -> None:
     """Fail closed if any protected reference bytes or secret strings appear in `packet`."""
     raw = canonical_bytes(packet)
+    raw_ascii = json.dumps(packet, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
+        "utf-8"
+    )
+    haystacks = [raw, raw_ascii, *_leaf_strings(packet)]
     for needle in protected_needles:
         for variant in _needle_variants(needle):
-            if variant in raw:
+            if any(variant in h for h in haystacks):
                 raise VisibilityError(
                     "protected reference or secret material leaked into Huddles packet"
                 )
+
+
+def _validate_delivered_packet(
+    packet: Any, *, protected_needles: Iterable[bytes | str] = ()
+) -> dict[str, str]:
+    """Validate structure, immutable initial reviewer_action, dedupe, and leak isolation."""
+    if not isinstance(packet, dict) or packet.get("schema") != HUDDLES_PACKET_SCHEMA:
+        raise IntegrityError("invalid Huddles review packet schema")
+    if not isinstance(packet.get("synthetic"), bool) or not isinstance(packet.get("dry_run"), bool):
+        raise IntegrityError("packet synthetic and dry_run fields must be booleans")
+    ra = packet.get("reviewer_action")
+    if (
+        not isinstance(ra, dict)
+        or ra.get("status") != "pending"
+        or ra.get("action_seq", 0) != 0
+        or ra.get("can_reviewer_promote") is not False
+        or ra.get("promotion_authority") != "project-gate-only"
+        or ra.get("allowed_actions") != list(REVIEWER_ACTIONS)
+    ):
+        raise IntegrityError("delivered packet must carry canonical pending reviewer_action")
+    check_packet_leaks(packet, protected_needles=protected_needles)
+    run_id = packet.get("run_id")
+    evaluator_revision = packet.get("evaluator_revision")
+    gate = packet.get("gate")
+    if not (
+        isinstance(run_id, str) and isinstance(evaluator_revision, str) and isinstance(gate, str)
+    ):
+        raise IntegrityError("run_id, evaluator_revision, and gate must be strings")
+    expected_dedupe = packet_dedupe(run_id, evaluator_revision, gate)
+    if packet.get("dedupe") != expected_dedupe:
+        raise IntegrityError("packet dedupe key does not match (run_id, evaluator_revision, gate)")
+    return expected_dedupe
 
 
 def build_review_packet(
@@ -138,6 +227,7 @@ def build_review_packet(
         "disputed_evidence_ids": disputed_evidence_ids,
         "reviewer_action": {
             "status": "pending",
+            "action_seq": 0,
             "allowed_actions": list(REVIEWER_ACTIONS),
             "promotion_authority": "project-gate-only",
             "can_reviewer_promote": False,
@@ -148,7 +238,7 @@ def build_review_packet(
         "audit_summary": audit_summary or {},
         "operations": operations or {},
     }
-    check_packet_leaks(packet, protected_needles=protected_needles)
+    _validate_delivered_packet(packet, protected_needles=protected_needles)
     return packet
 
 
@@ -165,6 +255,7 @@ class DeliveryResult:
 @dataclass(frozen=True)
 class ReviewerDecision:
     dedupe_digest: str
+    action_seq: int
     reviewer: str
     action: ReviewerAction
     note: str
@@ -197,8 +288,8 @@ class LocalMockHuddles:
     """Offline local mock of the Huddles interface. Never touches network or live rooms.
 
     Stores delivered packets immutably keyed on `(run_id, evaluator_revision, gate)`
-    and tracks reviewer actions separately, projecting the latest action status on
-    read so crash-recovery retries always deduplicate cleanly.
+    and tracks reviewer actions separately, projecting the latest action status and
+    1-based `action_seq` on read so crash-recovery retries always deduplicate cleanly.
     """
 
     def __init__(
@@ -208,8 +299,9 @@ class LocalMockHuddles:
         state_dir: Path | None = None,
         protected_needles: Iterable[bytes | str] = (),
     ) -> None:
-        if room.startswith(("http://", "https://", "wss://", "ws://")):
-            raise CapabilityError("LocalMockHuddles refuses live or remote room endpoints")
+        normalized_room = room.strip().lower()
+        if not normalized_room.startswith("local-mock://"):
+            raise CapabilityError("LocalMockHuddles only accepts local-mock:// room identifiers")
         self.room = room
         self.state_dir = Path(state_dir) if state_dir is not None else None
         self._protected = tuple(protected_needles)
@@ -227,10 +319,67 @@ class LocalMockHuddles:
         path = self._state_file()
         if path is None or not path.exists():
             return
-        data = json.loads(path.read_bytes())
-        self._packets = dict(data.get("packets", {}))
-        self._attempts = dict(data.get("attempts", {}))
-        self._actions = dict(data.get("actions", {}))
+        try:
+            data = json.loads(path.read_bytes())
+        except ValueError as exc:
+            raise IntegrityError("persisted Huddles mock room state is not valid JSON") from exc
+        if not isinstance(data, dict):
+            raise IntegrityError("persisted Huddles mock room state must be a JSON object")
+        raw_packets = data.get("packets", {})
+        raw_attempts = data.get("attempts", {})
+        raw_actions = data.get("actions", {})
+        if not (
+            isinstance(raw_packets, dict)
+            and isinstance(raw_attempts, dict)
+            and isinstance(raw_actions, dict)
+        ):
+            raise IntegrityError("persisted Huddles mock room state has malformed sections")
+
+        packets: dict[str, dict[str, Any]] = {}
+        for dd, pkt in raw_packets.items():
+            expected_dedupe = _validate_delivered_packet(pkt, protected_needles=self._protected)
+            if dd != expected_dedupe["digest"]:
+                raise IntegrityError(
+                    f"persisted packet key {dd!r} disagrees with its dedupe digest"
+                )
+            packets[dd] = json.loads(canonical_bytes(pkt))
+
+        attempts: dict[str, int] = {}
+        for dd, count in raw_attempts.items():
+            if dd not in packets or type(count) is not int or count < 1:
+                raise IntegrityError(f"invalid persisted delivery attempt count for {dd!r}")
+            attempts[dd] = count
+
+        actions: dict[str, list[dict[str, Any]]] = {}
+        for dd, entries in raw_actions.items():
+            if dd not in packets or not isinstance(entries, list):
+                raise IntegrityError(f"invalid persisted reviewer action list for {dd!r}")
+            validated: list[dict[str, Any]] = []
+            for idx, entry in enumerate(entries, start=1):
+                if (
+                    not isinstance(entry, dict)
+                    or entry.get("action") not in _REVIEWER_ACTIONS
+                    or not isinstance(entry.get("reviewer"), str)
+                    or not entry["reviewer"].strip()
+                    or not isinstance(entry.get("note", ""), str)
+                    or entry.get("promoted") is not False
+                    or entry.get("action_seq", idx) != idx
+                ):
+                    raise IntegrityError(f"invalid persisted reviewer action entry for {dd!r}")
+                validated.append(
+                    {
+                        "action_seq": idx,
+                        "reviewer": entry["reviewer"],
+                        "action": entry["action"],
+                        "note": entry.get("note", ""),
+                        "promoted": False,
+                    }
+                )
+            actions[dd] = validated
+
+        self._packets = packets
+        self._attempts = attempts
+        self._actions = actions
 
     def _save(self) -> None:
         path = self._state_file()
@@ -256,19 +405,13 @@ class LocalMockHuddles:
         actions = self._actions.get(dedupe_digest) or []
         if actions:
             pkt["reviewer_action"]["status"] = actions[-1]["action"]
+            pkt["reviewer_action"]["action_seq"] = actions[-1]["action_seq"]
+        else:
+            pkt["reviewer_action"]["action_seq"] = 0
         return pkt
 
     def deliver(self, packet: dict[str, Any]) -> DeliveryResult:
-        if not isinstance(packet, dict) or packet.get("schema") != HUDDLES_PACKET_SCHEMA:
-            raise IntegrityError("invalid Huddles review packet schema")
-        check_packet_leaks(packet, protected_needles=self._protected)
-        expected_dedupe = packet_dedupe(
-            packet["run_id"], packet["evaluator_revision"], packet["gate"]
-        )
-        if packet.get("dedupe") != expected_dedupe:
-            raise IntegrityError(
-                "packet dedupe key does not match (run_id, evaluator_revision, gate)"
-            )
+        expected_dedupe = _validate_delivered_packet(packet, protected_needles=self._protected)
         dd = expected_dedupe["digest"]
         encoded = canonical_bytes(packet)
 
@@ -318,16 +461,19 @@ class LocalMockHuddles:
                 f"disallowed reviewer action {action!r}; allowed actions are {REVIEWER_ACTIONS}. "
                 "Only the project gate may promote a candidate."
             )
+        seq = len(self._actions.setdefault(dedupe_digest, [])) + 1
         entry = {
+            "action_seq": seq,
             "reviewer": reviewer,
             "action": typed_action,
             "note": note,
             "promoted": False,
         }
-        self._actions.setdefault(dedupe_digest, []).append(entry)
+        self._actions[dedupe_digest].append(entry)
         self._save()
         return ReviewerDecision(
             dedupe_digest=dedupe_digest,
+            action_seq=seq,
             reviewer=reviewer,
             action=typed_action,
             note=note,
@@ -335,7 +481,7 @@ class LocalMockHuddles:
         )
 
     def actions_for(self, dedupe_digest: str) -> list[dict[str, Any]]:
-        return list(self._actions.get(dedupe_digest, []))
+        return [dict(e) for e in self._actions.get(dedupe_digest, [])]
 
     def get_packet(self, dedupe_digest: str) -> dict[str, Any] | None:
         return self._projected(dedupe_digest) if dedupe_digest in self._packets else None
@@ -395,6 +541,15 @@ class ProjectGate:
         controlled_comparison_complete: bool,
         heldout_untouched: bool = True,
     ) -> GateDecision:
+        if not isinstance(packet, dict) or packet.get("schema") != HUDDLES_PACKET_SCHEMA:
+            raise IntegrityError("invalid Huddles review packet schema")
+        if (
+            type(false_accepts) is not int
+            or false_accepts < 0
+            or type(false_success_claims) is not int
+            or false_success_claims < 0
+        ):
+            raise IntegrityError("false_accepts and false_success_claims must be non-negative ints")
         expected_dedupe = packet_dedupe(
             packet["run_id"], packet["evaluator_revision"], packet["gate"]
         )
@@ -403,13 +558,18 @@ class ProjectGate:
 
         reasons: list[str] = []
         hard_reject = False
-        current_status = (packet.get("reviewer_action") or {}).get("status")
+        ra = packet.get("reviewer_action") or {}
+        current_status = ra.get("status")
+        current_seq = ra.get("action_seq")
         if reviewer_decision is None:
             reasons.append("missing_reviewer_audit_decision")
         elif reviewer_decision.dedupe_digest != expected_dedupe["digest"]:
             reasons.append("reviewer_decision_packet_mismatch")
             hard_reject = True
-        elif current_status != reviewer_decision.action:
+        elif (
+            current_status != reviewer_decision.action
+            or current_seq != reviewer_decision.action_seq
+        ):
             reasons.append("stale_reviewer_decision")
             hard_reject = True
         elif reviewer_decision.action == "reject":
@@ -430,7 +590,8 @@ class ProjectGate:
         if false_success_claims > 0:
             reasons.append(f"false_success_claims:{false_success_claims}")
             hard_reject = True
-        if packet.get("synthetic") is True:
+        # Fail closed unless packet explicitly certifies synthetic=False.
+        if packet.get("synthetic") is not False:
             reasons.append("synthetic_fixture_cannot_promote")
         if not controlled_comparison_complete:
             reasons.append("incomplete_controlled_comparison")

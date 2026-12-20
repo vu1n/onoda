@@ -18,6 +18,7 @@ from typing import Any
 from onoda.adapters.pi.ingest import run_vte_claim
 from onoda.adapters.pi.vte import (
     _BLOCKING_FIELDS,
+    _SYNTHETIC_JOB_LABELS,
     VteJob,
     _accepted,
     _grade_value,
@@ -876,10 +877,26 @@ def fork_vte_run(
         raise ForkError(
             "cannot fork at finalized checkpoint; choose a checkpoint before the decision"
         )
+    if cp.capabilities.get("fork") not in (None, "supported"):
+        raise ForkError(f"checkpoint {checkpoint_digest} does not support forking")
+
+    # Collect pre-cut committed invocation ids so carried frontier entries are journal-verified.
+    parent_events = store.events(parent_run_id)
+    pre_cut_invocations: set[str] = {
+        ev.payload["invocation_id"]
+        for ev in parent_events
+        if ev.seq <= cp_seq and ev.type == "invocation.committed"
+    }
+    for anc_id, anc_seq in cp.ancestry_cut.items():
+        pre_cut_invocations |= {
+            ev.payload["invocation_id"]
+            for ev in store.events(anc_id)
+            if ev.seq <= anc_seq and ev.type == "invocation.committed"
+        }
 
     invalidated_invocations: list[str] = []
     invalidated_artifacts: list[str] = []
-    for ev in store.events(parent_run_id):
+    for ev in parent_events:
         if ev.seq <= cp_seq:
             continue
         if ev.type == "invocation.committed":
@@ -895,13 +912,15 @@ def fork_vte_run(
             )
     invalidated_artifacts = sorted(set(invalidated_artifacts))
 
-    # Cut at the checkpoint event's own journal seq so ancestor exports include the checkpoint.
-    cut = {parent_run_id: cp_seq, **cp.ancestry_cut}
+    # Put parent_run_id last so cp.ancestry_cut can never overwrite the parent visibility cut.
+    cut = {**cp.ancestry_cut, parent_run_id: cp_seq}
+    # Post-cut parent invocations are excluded by visibility_cut; keep ForkDeclaration.invalidated
+    # scoped to pre-cut frontier receipts so exported child bundles remain self-contained.
     decl = ForkDeclaration.new(
         new_run_id=new_run_id,
         parent=ParentRef(run_id=parent_run_id, checkpoint=checkpoint_digest),
         intervention=intervention,
-        invalidated=invalidated_invocations,
+        invalidated=[],
         visibility_cut=cut,
         budget_treatment="inherit-remaining",
         context_translation="checkpoint-cut",
@@ -909,10 +928,43 @@ def fork_vte_run(
     )
     decl_digest = store.put_record(decl)
 
-    synthetic = "synthetic" in parent.labels or bool(parent.config.get("orca", {}).get("stand_in"))
+    carried_parents: list[tuple[str, InvocationReceipt, bool]] = []
+    any_stand_in_job = False
+    for inv_id in cp.frontier:
+        if inv_id not in pre_cut_invocations:
+            raise ForkError(f"frontier receipt {inv_id} is not committed before checkpoint cut")
+        parent_rec = store.receipt(inv_id)
+        job_id = parent_rec.metadata.get("job_id")
+        if job_id is None or "log" not in parent_rec.outputs:
+            continue
+        exec_here = parent_rec.metadata.get("executed_here") is True
+        cache_hit = parent_rec.metadata.get("cache_hit") is True
+        if exec_here and cache_hit:
+            raise IntegrityError(f"job {job_id}: a cache hit is never an execution")
+        if parent_rec.metadata.get("stand_in") is True or bool(
+            _SYNTHETIC_JOB_LABELS & set(parent_rec.labels)
+        ):
+            any_stand_in_job = True
+        carried_parents.append((inv_id, parent_rec, exec_here or cache_hit))
+
+    synthetic = (
+        "synthetic" in parent.labels
+        or bool(parent.config.get("orca", {}).get("stand_in"))
+        or any_stand_in_job
+    )
     child_policy = intervention.get("to_policy", "forked-decision")
+    # Strip whole-run post-cut Pi artifact refs and isolate mode/variant from live scientific arms.
+    stripped_config = {
+        k: v for k, v in parent.config.items() if k not in ("spool", "broker_journal", "script")
+    }
+    base_variant = str(parent.config.get("variant", "S1"))
+    audit_variant = (
+        base_variant if base_variant.endswith("-audit-fork") else f"{base_variant}-audit-fork"
+    )
     child_config = {
-        **parent.config,
+        **stripped_config,
+        "mode": "vte-audit-fork",
+        "variant": audit_variant,
         "decision_policy": child_policy,
         "fork_operation": "explicit_fork",
     }
@@ -928,6 +980,7 @@ def fork_vte_run(
         labels=sorted(set(parent.labels) | {"forked", "explicit-fork"}),
     )
     store.put_record(child_run)
+    # Never place invalidated post-cut digests in event payload (export_bundle walks digests).
     store.append_event(
         new_run_id,
         actor="controller",
@@ -937,8 +990,8 @@ def fork_vte_run(
             "parent_run_id": parent_run_id,
             "checkpoint": checkpoint_digest,
             "intervention": intervention,
-            "invalidated": invalidated_invocations,
-            "invalidated_artifacts": invalidated_artifacts,
+            "excluded_post_cut_invocations": invalidated_invocations,
+            "excluded_post_cut_artifact_count": len(invalidated_artifacts),
         },
         payload_refs={
             "run": record_ref("run", new_run_id),
@@ -949,7 +1002,6 @@ def fork_vte_run(
     )
 
     visible = dict(cp.visible)
-    # Child records its own carried job receipts below, keeping frontier duplicate-free & monotone.
     frontier: list[str] = []
     init_cp = Checkpoint.new(
         run_id=new_run_id,
@@ -963,7 +1015,7 @@ def fork_vte_run(
         context={"stage": "fork-initialized", "parent_checkpoint": checkpoint_digest},
         capabilities={
             "reanalyze": "supported",
-            "fork": "supported",
+            "fork": "unsupported",
             "semantic_restart": "supported",
         },
     )
@@ -977,14 +1029,8 @@ def fork_vte_run(
     )
 
     # Carry forward pre-cut job bytes without forging cache_hit on unexecuted parent jobs.
-    for idx, inv_id in enumerate(cp.frontier, start=1):
-        parent_rec = store.receipt(inv_id)
-        job_id = parent_rec.metadata.get("job_id")
-        if job_id is None or "log" not in parent_rec.outputs:
-            continue
-        parent_ran = bool(parent_rec.metadata.get("executed_here")) or bool(
-            parent_rec.metadata.get("cache_hit")
-        )
+    for idx, (inv_id, parent_rec, parent_ran) in enumerate(carried_parents, start=1):
+        job_id = parent_rec.metadata["job_id"]
         child_inv_id = f"{new_run_id}.j{idx:03d}"
         carry_labels = (set(parent_rec.labels) - {"orca-local"}) | {"fork-carried"}
         if parent_ran:
@@ -1001,7 +1047,7 @@ def fork_vte_run(
                 "job_id": job_id,
                 "executed_here": False,
                 "cache_hit": parent_ran,
-                "stand_in": bool(parent_rec.metadata.get("stand_in")),
+                "stand_in": parent_rec.metadata.get("stand_in") is True,
                 "inherited_from": inv_id,
             },
             usage=Usage(
@@ -1024,6 +1070,36 @@ def fork_vte_run(
             },
         )
         frontier.append(child_inv_id)
+
+    # Post-carry quiescent checkpoint enables clean chained forking from this child run.
+    post_carry_cp = Checkpoint.new(
+        run_id=new_run_id,
+        event_seq=_last_event_seq(store, new_run_id),
+        boundary="job-collected",
+        phase="decide",
+        quiescent=True,
+        visible=dict(visible),
+        frontier=list(frontier),
+        ancestry_cut=dict(cut),
+        context={"stage": "pre-claim-decision", "decision_policy": child_policy},
+        capabilities={
+            "reanalyze": "supported",
+            "fork": "supported",
+            "semantic_restart": "supported",
+        },
+    )
+    post_carry_cp_digest = store.put_record(post_carry_cp)
+    store.append_event(
+        new_run_id,
+        actor="controller",
+        type="checkpoint",
+        payload={
+            "boundary": post_carry_cp.boundary,
+            "phase": post_carry_cp.phase,
+            "quiescent": True,
+        },
+        payload_refs={"checkpoint": record_ref("checkpoint", post_carry_cp_digest)},
+    )
 
     tail = _commit_claim_and_finalize(
         store,
@@ -1050,6 +1126,7 @@ def fork_vte_run(
         "run_id": new_run_id,
         "parent_run_id": parent_run_id,
         "parent_checkpoint": checkpoint_digest,
+        "pre_decision_checkpoint": post_carry_cp_digest,
         "fork_declaration_digest": decl_digest,
         "visibility_cut": cut,
         "invalidated_invocations": invalidated_invocations,

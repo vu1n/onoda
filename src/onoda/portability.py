@@ -999,7 +999,11 @@ def _parse_omissions(files: dict[str, bytes]) -> dict[str, dict[str, Any]]:
         raise ImportRejected("provenance/omissions.json is not a list")
     out: dict[str, dict[str, Any]] = {}
     for e in entries:
-        if not isinstance(e, dict) or not isinstance(e.get("digest"), str):
+        if (
+            not isinstance(e, dict)
+            or not isinstance(e.get("digest"), str)
+            or not is_digest(e["digest"])
+        ):
             raise ImportRejected("malformed omission entry")
         out[e["digest"]] = e
     return out
@@ -1034,11 +1038,14 @@ def import_bundle(
     When `evaluator_store` is provided, evaluator-only artifacts and `Evaluation`
     records route there instead of `store`, keeping `store` strictly agent-visible.
     """
-    if evaluator_store is not None and (
-        "agent" in evaluator_store.allowed_visibility
-        or "evaluator" not in evaluator_store.allowed_visibility
-    ):
-        raise VisibilityError("evaluator_store must accept evaluator visibility only")
+    if evaluator_store is not None:
+        if (
+            "agent" in evaluator_store.allowed_visibility
+            or "evaluator" not in evaluator_store.allowed_visibility
+        ):
+            raise VisibilityError("evaluator_store must accept evaluator visibility only")
+        if store.root.resolve() == evaluator_store.root.resolve():
+            raise VisibilityError("store and evaluator_store must be distinct directories")
 
     def _target(kind: str, rec: Record) -> Store:
         if evaluator_store is not None and (
@@ -1097,11 +1104,37 @@ def import_bundle(
                 if not present and ref not in omissions:
                     raise ImportRejected(f"journal {run_id} event {e.seq} references missing {ref}")
     for (kind, _), rec in sorted(records.items()):
+        is_eval_only = kind == "evaluation" or (
+            isinstance(rec, ArtifactDescriptor) and rec.visibility == "evaluator"
+        )
+        if manifest["profile"] != "evaluator" and is_eval_only:
+            raise VisibilityError(
+                f"bundle profile {manifest['profile']!r} must not contain evaluator-only records"
+            )
         target = _target(kind, rec)
         if isinstance(rec, ArtifactDescriptor) and rec.visibility not in target.allowed_visibility:
             raise VisibilityError(f"this store does not accept {rec.visibility!r} artifact")
         if kind == "evaluation" and "evaluator" not in target.allowed_visibility:
             raise VisibilityError("evaluation records need an evaluator-authorized store")
+    if evaluator_store is not None:
+        for run_id, events in journals.items():
+            for e in events:
+                for ref in e.payload_refs.values():
+                    if is_digest(ref):
+                        desc = records.get(("artifact", ref))
+                        if isinstance(desc, ArtifactDescriptor) and desc.visibility != "agent":
+                            raise VisibilityError(
+                                f"journal {run_id} event {e.seq} references non-agent {ref}"
+                            )
+                    else:
+                        rk, rid = _ref_key(ref)
+                        rec = records.get((rk, rid))
+                        if rk == "evaluation" or (
+                            isinstance(rec, ArtifactDescriptor) and rec.visibility != "agent"
+                        ):
+                            raise VisibilityError(
+                                f"journal {run_id} event {e.seq} references evaluator-only {ref}"
+                            )
     for run_id in journals:
         existing = store._journal_path(run_id)
         if existing.exists():

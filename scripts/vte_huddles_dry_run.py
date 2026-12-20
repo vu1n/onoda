@@ -93,7 +93,13 @@ def run_dry_run(work_root: Path) -> dict[str, Any]:
     case = load_vte_case(CASE_MANIFEST)
     refs = load_vte_references(case)
     ref_bytes = (case.root / case.manifest.references.path).read_bytes()
-    protected_needles = [ref_bytes, case.manifest.references.sha256]
+    expected_bytes = EXPECTED_VERDICTS.read_bytes()
+    protected_needles = [
+        ref_bytes,
+        case.manifest.references.sha256,
+        expected_bytes,
+        sha256_digest(expected_bytes),
+    ]
 
     src_agent = Store(work_root / "src-agent", clock=LogicalClock())
     src_eval = Store(

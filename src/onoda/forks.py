@@ -438,12 +438,7 @@ class RunView:
                     hidden |= {digest, record_ref("artifact", digest)}
             for inv_id in decl.invalidated:
                 hidden.add(record_ref("invocation", inv_id))
-                try:
-                    receipt = self.store.receipt(inv_id)
-                except MissingObjectError:
-                    # Cut-out post-checkpoint receipts are absent in exported child bundles.
-                    continue
-                for digest in receipt.outputs.values():
+                for digest in self.store.receipt(inv_id).outputs.values():
                     hidden |= {digest, record_ref("artifact", digest)}
         return hidden
 
