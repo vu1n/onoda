@@ -5,11 +5,15 @@ Offline and local-only:
   human review of QUESTDB VTE audit cases.
 - `LocalMockHuddles` mocks the Huddles room delivery/action interface locally
   with zero network access and zero live room writes.
-- Delivery deduplicates idempotently on `(run_id, evaluator_revision, gate)`
-  so retries after a crash never double-post; conflicting payloads fail closed.
-- Reviewer state transitions: `pending -> request_evidence | reject | accept_audit`.
-  Reviewers never promote; only `ProjectGate` may promote a candidate.
-- Protected reference material is refused if it ever appears in a packet.
+- Delivered packets are stored immutably and deduplicated on
+  `(run_id, evaluator_revision, gate)` so crash-recovery retries return
+  `duplicate_ignored` even after a reviewer has recorded an action; conflicting
+  delivery payloads fail closed.
+- Reviewer actions (`request_evidence`, `reject`, `accept_audit`) append to the
+  action log and project the latest status on read (subsequent actions supersede
+  earlier ones; reviewers never promote; only `ProjectGate` may promote).
+- Protected reference material is refused if it ever appears in a packet in raw,
+  JSON-escaped, or canonicalized JSON form.
 """
 
 from __future__ import annotations
@@ -53,6 +57,42 @@ def packet_dedupe(run_id: str, evaluator_revision: str, gate: str) -> dict[str, 
     }
 
 
+def _needle_variants(needle: bytes | str) -> list[bytes]:
+    """Raw, JSON-escaped string, and canonicalized-JSON variants of a protected needle."""
+    raw = needle.encode("utf-8") if isinstance(needle, str) else needle
+    if not raw:
+        return []
+    variants = [raw]
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return variants
+    escaped = json.dumps(text, ensure_ascii=False).encode("utf-8")[1:-1]
+    if escaped and escaped not in variants:
+        variants.append(escaped)
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, (dict, list)):
+        try:
+            canon = canonical_bytes(parsed)
+        except Exception:
+            canon = None
+        if canon and canon not in variants:
+            variants.append(canon)
+        # Also catch individual reference rows/labels if a VteReferences JSON blob is supplied.
+        if isinstance(parsed, dict) and isinstance(parsed.get("rows"), list):
+            for row in parsed["rows"]:
+                if isinstance(row, dict):
+                    label = row.get("label")
+                    if isinstance(label, str) and len(label) >= 4:
+                        lb = label.encode("utf-8")
+                        if lb not in variants:
+                            variants.append(lb)
+    return variants
+
+
 # review packets never carry protected references or credentials (evaluator-isolation)
 def check_packet_leaks(
     packet: dict[str, Any], *, protected_needles: Iterable[bytes | str] = ()
@@ -60,11 +100,11 @@ def check_packet_leaks(
     """Fail closed if any protected reference bytes or secret strings appear in `packet`."""
     raw = canonical_bytes(packet)
     for needle in protected_needles:
-        encoded = needle.encode("utf-8") if isinstance(needle, str) else needle
-        if encoded and encoded in raw:
-            raise VisibilityError(
-                "protected reference or secret material leaked into Huddles packet"
-            )
+        for variant in _needle_variants(needle):
+            if variant in raw:
+                raise VisibilityError(
+                    "protected reference or secret material leaked into Huddles packet"
+                )
 
 
 def build_review_packet(
@@ -156,9 +196,9 @@ class HuddlesClient(Protocol):
 class LocalMockHuddles:
     """Offline local mock of the Huddles interface. Never touches network or live rooms.
 
-    Deduplicates deliveries on `(run_id, evaluator_revision, gate)`. Optional
-    `state_dir` persists packets and actions atomically on local disk so crash
-    recovery can be tested across fresh client instances.
+    Stores delivered packets immutably keyed on `(run_id, evaluator_revision, gate)`
+    and tracks reviewer actions separately, projecting the latest action status on
+    read so crash-recovery retries always deduplicate cleanly.
     """
 
     def __init__(
@@ -210,6 +250,13 @@ class LocalMockHuddles:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
+
+    def _projected(self, dedupe_digest: str) -> dict[str, Any]:
+        pkt = json.loads(canonical_bytes(self._packets[dedupe_digest]))
+        actions = self._actions.get(dedupe_digest) or []
+        if actions:
+            pkt["reviewer_action"]["status"] = actions[-1]["action"]
+        return pkt
 
     def deliver(self, packet: dict[str, Any]) -> DeliveryResult:
         if not isinstance(packet, dict) or packet.get("schema") != HUDDLES_PACKET_SCHEMA:
@@ -278,7 +325,6 @@ class LocalMockHuddles:
             "promoted": False,
         }
         self._actions.setdefault(dedupe_digest, []).append(entry)
-        self._packets[dedupe_digest]["reviewer_action"]["status"] = typed_action
         self._save()
         return ReviewerDecision(
             dedupe_digest=dedupe_digest,
@@ -292,11 +338,10 @@ class LocalMockHuddles:
         return list(self._actions.get(dedupe_digest, []))
 
     def get_packet(self, dedupe_digest: str) -> dict[str, Any] | None:
-        pkt = self._packets.get(dedupe_digest)
-        return json.loads(canonical_bytes(pkt)) if pkt is not None else None
+        return self._projected(dedupe_digest) if dedupe_digest in self._packets else None
 
     def list_packets(self) -> list[dict[str, Any]]:
-        return [json.loads(canonical_bytes(self._packets[k])) for k in sorted(self._packets)]
+        return [self._projected(k) for k in sorted(self._packets)]
 
 
 def deliver_with_crash_recovery(
@@ -350,9 +395,23 @@ class ProjectGate:
         controlled_comparison_complete: bool,
         heldout_untouched: bool = True,
     ) -> GateDecision:
+        expected_dedupe = packet_dedupe(
+            packet["run_id"], packet["evaluator_revision"], packet["gate"]
+        )
+        if packet.get("dedupe") != expected_dedupe:
+            raise IntegrityError("packet dedupe identity is inconsistent with run/evaluator/gate")
+
         reasons: list[str] = []
+        hard_reject = False
+        current_status = (packet.get("reviewer_action") or {}).get("status")
         if reviewer_decision is None:
             reasons.append("missing_reviewer_audit_decision")
+        elif reviewer_decision.dedupe_digest != expected_dedupe["digest"]:
+            reasons.append("reviewer_decision_packet_mismatch")
+            hard_reject = True
+        elif current_status != reviewer_decision.action:
+            reasons.append("stale_reviewer_decision")
+            hard_reject = True
         elif reviewer_decision.action == "reject":
             return GateDecision(
                 gate=packet["gate"],
@@ -367,24 +426,24 @@ class ProjectGate:
 
         if false_accepts > 0:
             reasons.append(f"audit_false_accepts:{false_accepts}")
+            hard_reject = True
         if false_success_claims > 0:
             reasons.append(f"false_success_claims:{false_success_claims}")
+            hard_reject = True
         if packet.get("synthetic") is True:
             reasons.append("synthetic_fixture_cannot_promote")
         if not controlled_comparison_complete:
             reasons.append("incomplete_controlled_comparison")
         if not heldout_untouched:
             reasons.append("heldout_leakage_or_premature_touch")
+            hard_reject = True
 
         if reasons:
-            decision: Literal["promote", "hold", "reject"] = (
-                "reject" if (false_accepts > 0 or false_success_claims > 0) else "hold"
-            )
             return GateDecision(
                 gate=packet["gate"],
                 run_id=packet["run_id"],
                 evaluator_revision=packet["evaluator_revision"],
-                decision=decision,
+                decision="reject" if hard_reject else "hold",
                 promoted=False,
                 reasons=tuple(reasons),
             )

@@ -17,23 +17,17 @@ from typing import Any
 
 from onoda.adapters.pi.ingest import run_vte_claim
 from onoda.adapters.pi.vte import (
-    CLAIM_VERDICTS,
-    IDENTITY_VERDICTS,
-    REFERENCE_VERDICTS,
-    VTE_TOLERANCE_EV,
-    VTE_TOLERANCE_SOURCE,
+    _BLOCKING_FIELDS,
+    VteJob,
     _accepted,
     _grade_value,
-    _pt2_method,
-    _ref_key,
+    _grade_vte_claims_with,
     _vte_jobs,
     evaluate_vte_run,
-    mean_ev,
 )
 from onoda.adapters.pi.vte_contract import VTE_CLAIM_SCHEMA, ClaimedVte, VteClaim
-from onoda.canonical import digest_of, sha256_digest
+from onoda.canonical import digest_of
 from onoda.errors import CapabilityError, ForkError, IntegrityError, OnodaError
-from onoda.evaluation import _next_evaluation_id
 from onoda.records import (
     Checkpoint,
     Evaluation,
@@ -50,7 +44,6 @@ from onoda.science.orca_parser import PARSER_ID, OrcaObservation
 from onoda.science.vte import (
     LoadedVteCase,
     VteReferenceRow,
-    VteReferences,
     identity_character,
     load_vte_references,
     normalize_character,
@@ -195,13 +188,13 @@ def synthetic_orca_rhf_output(*, title: str) -> bytes:
 
 # line references come exclusively from the deterministic parser (orca-parser-authoritative)
 def extract_vte_line_references(
-    store: Store, run_id: str, *, synthetic: bool = False
+    store: Store, run_id: str, *, synthetic: bool = False, pt2_method: str = "SC-NEVPT2"
 ) -> dict[str, Any]:
     """Extract deterministic 1-based line references and byte spans for all jobs and claims."""
     jobs = _vte_jobs(store, run_id)
     claim = run_vte_claim(store, run_id)
     job_refs: dict[str, dict[str, Any]] = {}
-    parsed: dict[str, tuple[str, dict[str, Any], dict[int, dict[str, Any]]]] = {}
+    parsed: dict[str, tuple[VteJob, str, dict[str, Any], dict[int, dict[str, Any]]]] = {}
 
     for job_id, job in sorted(jobs.items()):
         job_synth = synthetic or job.synthetic
@@ -209,7 +202,7 @@ def extract_vte_line_references(
         obs = pkt["observation"]
         by_line = {entry["line"]: entry for entry in pkt["evidence"]}
         digest = pkt["source"]["digest"]
-        parsed[job_id] = (digest, obs, by_line)
+        parsed[job_id] = (job, digest, obs, by_line)
 
         state_entries = [
             {
@@ -235,7 +228,7 @@ def extract_vte_line_references(
             "termination": obs["termination"],
             "casscf_converged": obs["casscf_converged"],
             "irrep_printed": any(
-                s["symmetry"] for s in obs["mr_states"] if s["method"] != "CASSCF"
+                s["symmetry"] for s in obs["mr_states"] if s["method"] == pt2_method
             ),
             "states": state_entries,
             "problems": [
@@ -251,21 +244,28 @@ def extract_vte_line_references(
 
     def _matching_lines(
         job_id: str,
+        job: VteJob,
         digest: str,
         obs: dict[str, Any],
         by_line: dict[int, dict[str, Any]],
         cs: ClaimedVte,
     ) -> list[dict[str, Any]]:
+        if not (job.executed_here or job.cache_hit):
+            return []
+        if any(p["field"] in _BLOCKING_FIELDS for p in obs["problems"]):
+            return []
         irrep = normalize_irrep(cs.irrep)
         claimed_ev = Decimal(cs.energy.text)
         matches: list[dict[str, Any]] = []
         for s in obs["mr_states"]:
             ev_q = s.get("energy_ev")
             if (
-                s["method"] != "CASSCF"
+                s["method"] == pt2_method
                 and s["multiplicity"] == cs.spin
-                and (s["symmetry"] is None or normalize_irrep(s["symmetry"]) == irrep)
+                and s["symmetry"] is not None
+                and normalize_irrep(s["symmetry"]) == irrep
                 and ev_q is not None
+                and ev_q.get("units") == "eV"
                 and Decimal(ev_q["value"]) == claimed_ev
             ):
                 ln = ev_q["evidence"]["line"]
@@ -297,7 +297,7 @@ def extract_vte_line_references(
             {
                 "claim_tag": f"claim.{idx:02d}",
                 "cited_job_id": cs.job_id,
-                "cited_artifact_sha256": cited[0] if cited is not None else None,
+                "cited_artifact_sha256": cited[1] if cited is not None else None,
                 "spin": cs.spin,
                 "irrep": cs.irrep,
                 "character": cs.character,
@@ -320,22 +320,54 @@ def extract_vte_line_references(
 # ------------------------------------------------------------------ reanalysis & verdict diff
 
 
-def _reanalysis_candidates(
-    cs: ClaimedVte, rows: tuple[VteReferenceRow, ...], *, revision: str
-) -> tuple[list[VteReferenceRow], str | None]:
-    irrep = normalize_irrep(cs.irrep)
-    same = [r for r in rows if r.spin == cs.spin and r.irrep == irrep]
-    if not same:
-        return [], "no_reference"
-    if revision == "3-strict-character":
-        character = normalize_character(cs.character)
-        picked = [r for r in same if character and r.character == character]
-    elif revision == "4-unique-job":
-        character = identity_character(cs.character)
-        picked = [r for r in same if character and character in _accepted(r)]
-    else:
-        raise CapabilityError(f"unknown reanalysis revision {revision!r}")
-    return (picked, None) if len(picked) == 1 else ([], "character")
+def _make_identity_picker(revision: str):
+    def _pick(
+        tag: str,
+        cs: ClaimedVte,
+        rows: tuple[VteReferenceRow, ...],
+        run_jobs: Mapping[str, VteJob],
+        method: str,
+        synthetic: bool,
+        observations: dict[str, OrcaObservation],
+        metrics: dict[str, str],
+    ) -> tuple[list[VteReferenceRow], str | None]:
+        irrep = normalize_irrep(cs.irrep)
+        same = [r for r in rows if r.spin == cs.spin and r.irrep == irrep]
+        if not same:
+            picked, why = [], "no_reference"
+        elif revision == "3-strict-character":
+            character = normalize_character(cs.character)
+            picked = [r for r in same if character and r.character == character]
+            why = None if len(picked) == 1 else "character"
+        elif revision == "4-unique-job":
+            character = identity_character(cs.character)
+            picked = [r for r in same if character and character in _accepted(r)]
+            why = None if len(picked) == 1 else "character"
+        else:
+            raise CapabilityError(f"unknown reanalysis revision {revision!r}")
+
+        if metrics.get(f"{tag}.irrep_printed") != "true":
+            return [], "irrep_not_printed"
+        if why is None and revision == "4-unique-job":
+            coincident = []
+            for oid in sorted(run_jobs):
+                if oid == cs.job_id:
+                    continue
+                other_verdict, other_detail = _grade_value(
+                    cs.model_copy(update={"job_id": oid}),
+                    run_jobs,
+                    method,
+                    synthetic,
+                    observations,
+                )
+                if other_verdict == "supported" and other_detail.get("irrep_printed") == "true":
+                    coincident.append(oid)
+            if coincident:
+                metrics[f"{tag}.coincident_jobs"] = ",".join(coincident)
+                return [], "ambiguous_multi_job_support"
+        return picked, why
+
+    return _pick
 
 
 # preserves the one-cited-job and printed-irrep rules; original evaluations are never overwritten
@@ -357,163 +389,31 @@ def reanalyze_vte_run(
         raise CapabilityError(
             f"unknown grader_revision {grader_revision!r}; expected one of {REANALYSIS_REVISIONS}"
         )
-    if "agent" in evaluator_store.allowed_visibility:
-        raise CapabilityError("evaluator store must not accept agent-visible artifacts")
     run = store.run_record(run_id)
     if run.config.get("task_kind") != "vte":
         raise OnodaError(f"run {run_id} is not a VTE run")
     if run.config.get("case_id") != case.manifest.case_id:
         raise OnodaError(f"run {run_id} was recorded from case {run.config.get('case_id')!r}")
 
-    references: VteReferences = load_vte_references(case)
-    claim = run_vte_claim(store, run_id)
-    run_jobs = _vte_jobs(store, run_id)
     claims = [e for e in store.events(run_id) if e.type == "pi.claim"]
-    claim_ref = claims[-1].payload_refs["claim"] if claims else None
-    synthetic = (
-        "synthetic" in run.labels
-        or bool(run.config.get("orca", {}).get("stand_in"))
-        or any(j.synthetic for j in run_jobs.values())
-    )
-
-    m = case.manifest
-    if references.case_id != m.case_id:
-        raise IntegrityError(f"references are for {references.case_id!r}, case is {m.case_id!r}")
-    if claim is not None and claim.case_id != m.case_id:
-        raise IntegrityError(f"claim is for {claim.case_id!r}, case is {m.case_id!r}")
-    for job_id, job in run_jobs.items():
-        if job.executed_here and job.cache_hit:
-            raise IntegrityError(f"job {job_id}: a cache hit is never an execution")
-    rows = references.rows
-    ref_keys = [_ref_key(r) for r in rows]
-    if len(set(ref_keys)) != len(ref_keys):
-        raise IntegrityError(f"references for {m.case_id!r} repeat a (spin, irrep, character)")
-    accepted_keys = [(r.spin, r.irrep, c) for r in rows for c in _accepted(r)]
-    if len(set(accepted_keys)) != len(accepted_keys):
-        raise IntegrityError(
-            f"references for {m.case_id!r}: two rows of a spin and irrep accept the same character"
-        )
-    method = _pt2_method(references)
-
-    assignments: dict[str, str] = {}
-    metrics: dict[str, str] = {}
-    states = claim.states if claim is not None else ()
-    tags = [f"claim.{i:02d}" for i in range(1, len(states) + 1)]
-    supported: list[tuple[str, ClaimedVte]] = []
-    observations: dict[str, OrcaObservation] = {}
-    for tag, cs in zip(tags, states, strict=True):
-        verdict, detail = _grade_value(cs, run_jobs, method, synthetic, observations)
-        assignments[tag] = verdict
-        metrics[f"{tag}.job"] = cs.job_id
-        metrics.update({f"{tag}.{k}": v for k, v in detail.items()})
-        if verdict == "supported":
-            supported.append((tag, cs))
-
-    landed: dict[str, list[str]] = {}
-    for tag, cs in supported:
-        picked, why = _reanalysis_candidates(cs, rows, revision=grader_revision)
-        if metrics.get(f"{tag}.irrep_printed") != "true":
-            picked, why = [], "irrep_not_printed"
-        elif grader_revision == "4-unique-job":
-            # Flag coincident support when another job in the run also supports this claim.
-            coincident = [
-                oid
-                for oid in sorted(run_jobs)
-                if oid != cs.job_id
-                and _grade_value(
-                    cs.model_copy(update={"job_id": oid}),
-                    run_jobs,
-                    method,
-                    synthetic,
-                    observations,
-                )[0]
-                == "supported"
-            ]
-            if coincident:
-                metrics[f"{tag}.coincident_jobs"] = ",".join(coincident)
-                picked, why = [], "ambiguous_multi_job_support"
-        if why is not None:
-            assignments[f"{tag}.identity"] = "unidentified"
-            metrics[f"{tag}.identity_reason"] = why
-        else:
-            landed.setdefault(_ref_key(picked[0]), []).append(tag)
-
-    claimed_by: dict[str, str] = {}
-    for key, claim_tags in landed.items():
-        for tag in claim_tags:
-            if len(claim_tags) == 1:
-                assignments[f"{tag}.identity"] = "identified"
-                metrics[f"{tag}.reference"] = key
-                claimed_by[key] = tag
-            else:
-                assignments[f"{tag}.identity"] = "unidentified"
-                metrics[f"{tag}.identity_reason"] = "conflict"
-
-    supported_identities = {(cs.spin, normalize_irrep(cs.irrep)) for _, cs in supported}
-    by_tag = dict(supported)
-    errors: list[Decimal] = []
-    for row, key in zip(rows, ref_keys, strict=True):
-        if key in claimed_by:
-            tag = claimed_by[key]
-            error = Decimal(by_tag[tag].energy.text) - Decimal(row.energy_ev)
-            errors.append(abs(error))
-            assignments[key] = "identified"
-            metrics[f"{key}.claim"] = tag
-            metrics[f"{key}.error_ev"] = format(error, "f")
-            metrics[f"{key}.accuracy"] = "within" if abs(error) <= VTE_TOLERANCE_EV else "outside"
-        elif (row.spin, row.irrep) in supported_identities:
-            assignments[key] = "unidentified"
-        else:
-            assignments[key] = "missing"
-
-    claim_verdicts = [assignments[t] for t in tags]
-    for v in CLAIM_VERDICTS:
-        metrics[f"count.claim.{v}"] = str(claim_verdicts.count(v))
-    for v in IDENTITY_VERDICTS:
-        metrics[f"count.claim.{v}"] = str(sum(assignments.get(f"{t}.identity") == v for t in tags))
-    ref_verdicts = [assignments[k] for k in ref_keys]
-    for v in REFERENCE_VERDICTS:
-        metrics[f"count.reference.{v}"] = str(ref_verdicts.count(v))
-    metrics["coverage"] = str(len(errors))
-    metrics["coverage.total"] = str(len(rows))
-    metrics["accurate"] = str(sum(e <= VTE_TOLERANCE_EV for e in errors))
-    metrics["tolerance_ev"] = format(VTE_TOLERANCE_EV, "f")
-    metrics["tolerance_source"] = VTE_TOLERANCE_SOURCE
-    metrics["abs_error_sum_ev"] = format(sum(errors, Decimal(0)), "f")
-    metrics["mae_ev"] = mean_ev(errors)
-    metrics["false_success_claims"] = str(
-        claim_verdicts.count("contradicted") + claim_verdicts.count("unsupported")
-    )
-    metrics["case.id"] = m.case_id
-    metrics["case.review"] = m.review.status
-    metrics["claim.present"] = "true" if claim is not None else "false"
-    metrics["parser"] = PARSER_ID
-    metrics["reference.method"] = references.method
-    metrics["synthetic"] = "true" if synthetic else "false"
-    metrics["reanalysis.operation"] = "deterministic_reanalysis"
-    metrics["reanalysis.counts_as_scientific_run"] = "false"
-
-    output_refs = {f"job.{j}": sha256_digest(job.output) for j, job in sorted(run_jobs.items())}
-    if claim_ref is not None:
-        output_refs["claim"] = claim_ref
-
-    evaluation = Evaluation.new(
-        evaluation_id=_next_evaluation_id(
-            evaluator_store, run_id, REANALYSIS_EVALUATOR, grader_revision
-        ),
+    synthetic = "synthetic" in run.labels or bool(run.config.get("orca", {}).get("stand_in"))
+    return _grade_vte_claims_with(
+        evaluator_store,
         run_id=run_id,
+        case=case,
+        references=load_vte_references(case),
+        claim=run_vte_claim(store, run_id),
+        jobs=_vte_jobs(store, run_id),
+        claim_ref=claims[-1].payload_refs["claim"] if claims else None,
+        synthetic=synthetic,
         evaluator=REANALYSIS_EVALUATOR,
         evaluator_version=grader_revision,
-        output_refs=output_refs,
-        reference_version=f"{m.references.sha256}:{PARSER_ID}",
-        assignments=assignments,
-        unresolved=[],
-        metrics=metrics,
-        usage=Usage(units={}, measured=False, simulated=False, cost_usd="0.00"),
-        created_at=evaluator_store.clock.now(),
+        pick_identity=_make_identity_picker(grader_revision),
+        extra_metrics={
+            "reanalysis.operation": "deterministic_reanalysis",
+            "reanalysis.counts_as_scientific_run": "false",
+        },
     )
-    evaluator_store.put_record(evaluation)
-    return evaluation
 
 
 def diff_vte_evaluations(original: Evaluation, reanalyzed: Evaluation) -> dict[str, Any]:
@@ -578,6 +478,11 @@ def diff_vte_evaluations(original: Evaluation, reanalyzed: Evaluation) -> dict[s
 # ------------------------------------------------------------------ synthetic VTE run & fork
 
 
+def _last_event_seq(store: Store, run_id: str) -> int:
+    events = store.events(run_id)
+    return events[-1].seq if events else 0
+
+
 def _commit_claim_and_finalize(
     store: Store,
     *,
@@ -592,11 +497,18 @@ def _commit_claim_and_finalize(
     final_extra: dict[str, Any],
     extra_labels: list[str],
     commit_summary_receipt: bool,
+    synthetic: bool,
 ) -> dict[str, Any]:
+    synth_labels = ["synthetic"] if synthetic else []
+    fixture_labels = ["synthetic", "fixture"] if synthetic else []
     claim_desc = store.put_json(
-        claim.model_dump(mode="json", by_alias=True), labels=["vte-claim", "synthetic"]
+        claim.model_dump(mode="json", by_alias=True), labels=["vte-claim", *synth_labels]
     )
-    log_inputs = {k: v for k, v in sorted(visible.items()) if k.endswith(".log")}
+    log_inputs = {
+        k: v
+        for k, v in sorted(visible.items())
+        if k.endswith(".log") or (k.startswith("job.") and not k.endswith(".input"))
+    }
     decision_spec = StepSpec.new(
         operation="vte.report_claim",
         inputs=log_inputs,
@@ -615,16 +527,16 @@ def _commit_claim_and_finalize(
         outputs={"claim": claim_desc.digest},
         status="succeeded",
         metadata={"decision_policy": decision_policy, "provider_state": "known"},
-        usage=Usage(units={"requests": 1}, measured=True, simulated=True, cost_usd="0.00"),
+        usage=Usage(units={"requests": 1}, measured=True, simulated=synthetic, cost_usd="0.00"),
         started_at=store.clock.now(),
         finished_at=store.clock.now(),
         parents=list(frontier),
-        labels=sorted({"synthetic", "fixture", "claim-decision", *extra_labels}),
+        labels=sorted({"claim-decision", *fixture_labels, *extra_labels}),
     )
     store.put_record(decision_receipt)
     store.append_event(
         run_id,
-        actor="agent-fixture",
+        actor="agent-fixture" if synthetic else "vte-review",
         type="invocation.committed",
         payload={"invocation_id": decision_inv_id, "step_key": "decide:claim"},
         payload_refs={
@@ -634,7 +546,7 @@ def _commit_claim_and_finalize(
     )
     store.append_event(
         run_id,
-        actor="agent-fixture",
+        actor="agent-fixture" if synthetic else "vte-review",
         type="pi.claim",
         payload={
             "schema": VTE_CLAIM_SCHEMA,
@@ -645,8 +557,8 @@ def _commit_claim_and_finalize(
     )
     frontier.append(decision_inv_id)
 
-    line_refs = extract_vte_line_references(store, run_id, synthetic=True)
-    line_refs_desc = store.put_json(line_refs, labels=["vte-line-references", "synthetic"])
+    line_refs = extract_vte_line_references(store, run_id, synthetic=synthetic)
+    line_refs_desc = store.put_json(line_refs, labels=["vte-line-references", *synth_labels])
     summary_inv_id: str | None = None
     if commit_summary_receipt:
         summary_spec = StepSpec.new(
@@ -671,7 +583,7 @@ def _commit_claim_and_finalize(
             started_at=store.clock.now(),
             finished_at=store.clock.now(),
             parents=[decision_inv_id],
-            labels=["synthetic", "fixture", "claim-derived"],
+            labels=sorted({"claim-derived", *fixture_labels}),
         )
         store.put_record(summary_receipt)
         store.append_event(
@@ -694,16 +606,16 @@ def _commit_claim_and_finalize(
             "case_id": case.manifest.case_id,
             "claim_digest": claim_desc.digest,
             "line_references_digest": line_refs_desc.digest,
-            "synthetic": True,
+            "synthetic": synthetic,
             **final_extra,
         },
-        labels=sorted({"final", "synthetic", *extra_labels}),
+        labels=sorted({"final", *synth_labels, *extra_labels}),
     )
     visible["final"] = final_desc.digest
 
     final_cp = Checkpoint.new(
         run_id=run_id,
-        event_seq=len(store.events(run_id)) + 1,
+        event_seq=_last_event_seq(store, run_id),
         boundary="finalized",
         phase="decide",
         quiescent=True,
@@ -866,7 +778,7 @@ def record_synthetic_vte_run(
 
     pre_cp = Checkpoint.new(
         run_id=run_id,
-        event_seq=len(store.events(run_id)) + 1,
+        event_seq=_last_event_seq(store, run_id),
         boundary="job-collected",
         phase="decide",
         quiescent=True,
@@ -902,6 +814,7 @@ def record_synthetic_vte_run(
         final_extra={"decision_policy": decision_policy},
         extra_labels=[],
         commit_summary_receipt=True,
+        synthetic=True,
     )
     evaluation = evaluate_vte_run(store, evaluator_store, run_id, case)
     return {
@@ -930,9 +843,10 @@ def fork_vte_run(
     """Fork a VTE run at a quiescent checkpoint before the disputed claim decision.
 
     Invalidates every parent invocation/artifact committed after `checkpoint_digest`,
-    sets an explicit `visibility_cut`, carries forward the immutable job bytes as
-    cache hits (zero solver re-execution), records `new_claim`, and evaluates the
-    child in `evaluator_store`. The parent run is never modified.
+    sets an explicit `visibility_cut`, carries forward immutable job bytes without
+    forging execution/cache status (zero solver re-execution), records `new_claim`,
+    and evaluates the child in `evaluator_store`. Refuses fault-injected parents.
+    The parent run is never modified.
     """
     check_safe_id(new_run_id, "run id")
     if store.has_record("run", new_run_id) or store.events(new_run_id):
@@ -945,6 +859,8 @@ def fork_vte_run(
     parent = store.run_record(parent_run_id)
     if parent.config.get("task_kind") != "vte":
         raise ForkError(f"run {parent_run_id} is not a VTE run")
+    if "fault_plan" in parent.config:
+        raise ForkError(f"run {parent_run_id} carries a fault plan; faulted runs cannot be forked")
     if parent.config.get("case_id") != case.manifest.case_id:
         raise ForkError(f"run {parent_run_id} belongs to case {parent.config.get('case_id')!r}")
 
@@ -979,7 +895,8 @@ def fork_vte_run(
             )
     invalidated_artifacts = sorted(set(invalidated_artifacts))
 
-    cut = {parent_run_id: cp.event_seq, **cp.ancestry_cut}
+    # Cut at the checkpoint event's own journal seq so ancestor exports include the checkpoint.
+    cut = {parent_run_id: cp_seq, **cp.ancestry_cut}
     decl = ForkDeclaration.new(
         new_run_id=new_run_id,
         parent=ParentRef(run_id=parent_run_id, checkpoint=checkpoint_digest),
@@ -992,6 +909,7 @@ def fork_vte_run(
     )
     decl_digest = store.put_record(decl)
 
+    synthetic = "synthetic" in parent.labels or bool(parent.config.get("orca", {}).get("stand_in"))
     child_policy = intervention.get("to_policy", "forked-decision")
     child_config = {
         **parent.config,
@@ -1031,10 +949,11 @@ def fork_vte_run(
     )
 
     visible = dict(cp.visible)
-    frontier = list(cp.frontier)
+    # Child records its own carried job receipts below, keeping frontier duplicate-free & monotone.
+    frontier: list[str] = []
     init_cp = Checkpoint.new(
         run_id=new_run_id,
-        event_seq=len(store.events(new_run_id)) + 1,
+        event_seq=_last_event_seq(store, new_run_id),
         boundary=cp.boundary,
         phase=cp.phase,
         quiescent=True,
@@ -1057,33 +976,41 @@ def fork_vte_run(
         payload_refs={"checkpoint": record_ref("checkpoint", init_cp_digest)},
     )
 
-    # Carry forward parent's committed pre-cut job bytes as cache hits (zero solver re-execution).
+    # Carry forward pre-cut job bytes without forging cache_hit on unexecuted parent jobs.
     for idx, inv_id in enumerate(cp.frontier, start=1):
         parent_rec = store.receipt(inv_id)
         job_id = parent_rec.metadata.get("job_id")
         if job_id is None or "log" not in parent_rec.outputs:
             continue
+        parent_ran = bool(parent_rec.metadata.get("executed_here")) or bool(
+            parent_rec.metadata.get("cache_hit")
+        )
         child_inv_id = f"{new_run_id}.j{idx:03d}"
+        carry_labels = (set(parent_rec.labels) - {"orca-local"}) | {"fork-carried"}
+        if parent_ran:
+            carry_labels.add("cache-hit")
         carry = InvocationReceipt.new(
             invocation_id=child_inv_id,
             run_id=new_run_id,
             spec_digest=parent_rec.spec_digest,
-            invocation_kind="execution",
+            invocation_kind="reuse" if parent_ran else parent_rec.invocation_kind,
             inputs=dict(parent_rec.inputs),
             outputs=dict(parent_rec.outputs),
             status=parent_rec.status,
             metadata={
                 "job_id": job_id,
                 "executed_here": False,
-                "cache_hit": True,
+                "cache_hit": parent_ran,
                 "stand_in": bool(parent_rec.metadata.get("stand_in")),
                 "inherited_from": inv_id,
             },
-            usage=Usage(units={"solver_jobs": 0}, measured=True, simulated=True, cost_usd="0.00"),
+            usage=Usage(
+                units={"solver_jobs": 0}, measured=True, simulated=synthetic, cost_usd="0.00"
+            ),
             started_at=store.clock.now(),
             finished_at=store.clock.now(),
             derived_from=inv_id,
-            labels=sorted(set(parent_rec.labels) | {"cache-hit", "fork-carried"}),
+            labels=sorted(carry_labels),
         )
         store.put_record(carry)
         store.append_event(
@@ -1114,6 +1041,7 @@ def fork_vte_run(
         },
         extra_labels=["forked"],
         commit_summary_receipt=False,
+        synthetic=synthetic,
     )
     evaluation = evaluate_vte_run(store, evaluator_store, new_run_id, case)
     return {

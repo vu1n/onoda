@@ -15,6 +15,7 @@ Covers all four First PR requirements without live solver, paid calls, or live r
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import shutil
 import socket
@@ -38,7 +39,7 @@ from onoda.adapters.pi.vte_review import (
 from onoda.canonical import canonical_bytes, sha256_digest
 from onoda.cli import main as cli_main
 from onoda.clock import LogicalClock
-from onoda.errors import CapabilityError, IntegrityError, VisibilityError
+from onoda.errors import CapabilityError, ForkError, IntegrityError, OnodaError, VisibilityError
 from onoda.forks import RunView
 from onoda.huddles import (
     HUDDLES_PACKET_SCHEMA,
@@ -49,7 +50,7 @@ from onoda.huddles import (
     deliver_with_crash_recovery,
 )
 from onoda.portability import export_bundle, import_bundle
-from onoda.records import Evaluation
+from onoda.records import Evaluation, ForkDeclaration, Run
 from onoda.replay import replay_run
 from onoda.science.vte import load_vte_case, load_vte_references
 from onoda.store import Store
@@ -59,6 +60,7 @@ CASE_MANIFEST = REPO / "cases-dev" / "questdb" / "diazomethane" / "diazomethane.
 EXPECTED_PATH = (
     REPO / "tests" / "fixtures" / "questdb_audit" / "diazomethane_expected_verdicts.json"
 )
+DRY_RUN_SCRIPT = REPO / "scripts" / "vte_huddles_dry_run.py"
 
 
 def _case():
@@ -189,7 +191,7 @@ def test_missing_symmetry_control_value_support_vs_identification(ev_store):
 
 
 def test_repeated_values_controls_duplicate_and_coincident_second_job(tmp_path, ev_store):
-    """Covers both duplicate-claim conflict and the #52 coincident-second-job phenomenon."""
+    """Covers duplicate-claim conflict, #52 coincident job, and symmetry-less non-interference."""
     case = _case()
     refs = load_vte_references(case)
     exp_dup = _expected()["repeated_values_duplicate_claim"]
@@ -220,6 +222,11 @@ def test_repeated_values_controls_duplicate_and_coincident_second_job(tmp_path, 
         states=[(1, "A2", 0, "0.120023", "3.266", "26342.0")],
         with_symmetry=True,
     )
+    nosym_out = synthetic_orca_nevpt2_output(
+        title="diazomethane-job-E-nosym",
+        states=[(1, None, 0, "0.120023", "3.266", "26342.0")],
+        with_symmetry=False,
+    )
     three_jobs = {
         "j0001": VteJob(raw["j0001"][1], executed_here=True, cache_hit=False, synthetic=True),
         "j0002": VteJob(raw["j0002"][1], executed_here=True, cache_hit=False, synthetic=True),
@@ -235,11 +242,10 @@ def test_repeated_values_controls_duplicate_and_coincident_second_job(tmp_path, 
         claim=VteClaim(case_id=case.manifest.case_id, states=(st,)),
         jobs=three_jobs,
     )
-    # Only j0004 (which independently prints 1 A2 3.266) is accepted; j0002 is rejected.
     assert rep.graded["other_job"] == 2
     assert rep.accepted["other_job"] == exp_coinc["other_job_coincident_accepts"]
 
-    # Deterministic 4-unique-job reanalysis explicitly flags coincident multi-job support.
+    # Deterministic 4-unique-job flags coincident symmetry-printed j0004, ignores nosym j0005.
     coinc_store = Store(tmp_path / "coinc-agent", clock=LogicalClock())
     coinc_eval = Store(
         tmp_path / "coinc-eval", clock=LogicalClock(), allowed_visibility=("evaluator",)
@@ -249,7 +255,11 @@ def test_repeated_values_controls_duplicate_and_coincident_second_job(tmp_path, 
         coinc_eval,
         run_id="coinc-run",
         case=case,
-        jobs={**raw, "j0004": (b"! RIJCOSX\n", coinc_out)},
+        jobs={
+            **raw,
+            "j0004": (b"! RIJCOSX\n", coinc_out),
+            "j0005": (b"! NoSym\n", nosym_out),
+        },
         claim=VteClaim(case_id=case.manifest.case_id, states=(st,)),
     )
     unique_ev = reanalyze_vte_run(
@@ -260,6 +270,24 @@ def test_repeated_values_controls_duplicate_and_coincident_second_job(tmp_path, 
         unique_ev.metrics["claim.01.identity_reason"] == exp_coinc["unique_job_reanalysis_reason"]
     )
     assert unique_ev.metrics["claim.01.coincident_jobs"] == "j0004"
+
+    # With ONLY symmetry-less j0005 (no symmetry-printed coincident job), claim stays identified.
+    nosym_store = Store(tmp_path / "nosym-only-agent", clock=LogicalClock())
+    nosym_eval = Store(
+        tmp_path / "nosym-only-eval", clock=LogicalClock(), allowed_visibility=("evaluator",)
+    )
+    record_synthetic_vte_run(
+        nosym_store,
+        nosym_eval,
+        run_id="nosym-coinc",
+        case=case,
+        jobs={**raw, "j0005": (b"! NoSym\n", nosym_out)},
+        claim=VteClaim(case_id=case.manifest.case_id, states=(st,)),
+    )
+    unique_clean = reanalyze_vte_run(
+        nosym_store, nosym_eval, "nosym-coinc", case, grader_revision="4-unique-job"
+    )
+    assert unique_clean.assignments["claim.01.identity"] == "identified"
 
 
 def test_missing_output_controls(ev_store):
@@ -317,6 +345,7 @@ def test_bundle_round_trip_offline_tamper_refusal_and_reanalysis_diff(tmp_path, 
     case = _case()
     expected = _expected()["reanalysis_v4_to_v3_strict_character"]
     ref_bytes = (case.root / case.manifest.references.path).read_bytes()
+    ref_canon = canonical_bytes(json.loads(ref_bytes))
     expected_bytes = EXPECTED_PATH.read_bytes()
 
     src_agent = Store(tmp_path / "src-agent", clock=LogicalClock())
@@ -333,11 +362,40 @@ def test_bundle_round_trip_offline_tamper_refusal_and_reanalysis_diff(tmp_path, 
         src_agent, src_eval, run_id="diaz-roundtrip", case=case, jobs=jobs, claim=claim
     )
 
+    # Also commit an evaluator-only ArtifactDescriptor referenced by a second Evaluation to
+    # verify evaluator-visibility objects route strictly to evaluator_store on import.
+    eval_note = src_eval.put_json(
+        {"note": "evaluator-only-audit-pin"}, visibility="evaluator", labels=["evaluator-note"]
+    )
+    base_ev = rec["evaluation"]
+    pinned_ev = Evaluation.new(
+        evaluation_id="diaz-roundtrip.audit-pin-v1.001",
+        run_id="diaz-roundtrip",
+        evaluator="audit-pin",
+        evaluator_version="1",
+        output_refs={"note": eval_note.digest},
+        reference_version=base_ev.reference_version,
+        assignments={"pin": "ok"},
+        unresolved=[],
+        metrics={},
+        usage=base_ev.usage,
+        created_at=src_eval.clock.now(),
+    )
+    src_eval.put_record(pinned_ev)
+
     for digest in src_agent.iter_object_digests():
         blob = src_agent.get_bytes(digest)
         assert ref_bytes not in blob
+        assert ref_canon not in blob
         assert expected_bytes not in blob
         assert case.manifest.references.sha256.encode() not in blob
+
+    # Line reference match pins exact line text and byte span in Job A output.
+    line_match = rec["line_references"]["claims"][0]["cited_job_line_matches"][0]
+    assert line_match["line"] > 0
+    assert "3.266" in line_match["text"]
+    span_bytes = jobs["j0001"][1][line_match["byte_start"] : line_match["byte_end"]]
+    assert b"3.266" in span_bytes
 
     bundle = tmp_path / "diaz.bundle"
     manifest = export_bundle(
@@ -350,8 +408,7 @@ def test_bundle_round_trip_offline_tamper_refusal_and_reanalysis_diff(tmp_path, 
     inv_paths = {e["path"] for e in manifest["inventory"]}
     assert "environment/environment.json" in inv_paths
     assert "records/run/diaz-roundtrip.json" in inv_paths
-    assert f"records/evaluation/{rec['evaluation'].evaluation_id}.json" in inv_paths
-    assert rec["line_references"]["claims"][0]["cited_job_line_matches"][0]["line"] > 0
+    assert f"records/evaluation/{base_ev.evaluation_id}.json" in inv_paths
 
     agent_bundle = tmp_path / "diaz-agent.bundle"
     agent_manifest = export_bundle(
@@ -362,12 +419,27 @@ def test_bundle_round_trip_offline_tamper_refusal_and_reanalysis_diff(tmp_path, 
         evaluator_store=src_eval,
     )
     assert not any(e["path"].startswith("records/evaluation/") for e in agent_manifest["inventory"])
+    for file_path in agent_bundle.rglob("*"):
+        if file_path.is_file():
+            data = file_path.read_bytes()
+            assert ref_bytes not in data
+            assert ref_canon not in data
+            assert case.manifest.references.sha256.encode() not in data
 
     def _no_network(*args, **kwargs):
         raise AssertionError("network access attempted during offline import/reanalysis")
 
     monkeypatch.setattr(socket, "socket", _no_network)
     monkeypatch.setattr(socket, "create_connection", _no_network)
+
+    # Passing an agent-capable store as evaluator_store fails closed (kills M02).
+    mixed_store = Store(
+        tmp_path / "mixed", clock=LogicalClock(), allowed_visibility=("agent", "evaluator")
+    )
+    with pytest.raises(VisibilityError, match="evaluator visibility only"):
+        import_bundle(
+            bundle, Store(tmp_path / "tmp-a", clock=LogicalClock()), evaluator_store=mixed_store
+        )
 
     fresh_agent = Store(tmp_path / "fresh-agent", clock=LogicalClock())
     fresh_eval = Store(
@@ -376,7 +448,12 @@ def test_bundle_round_trip_offline_tamper_refusal_and_reanalysis_diff(tmp_path, 
     rep = import_bundle(bundle, fresh_agent, evaluator_store=fresh_eval)
     assert rep.exact_replay is True
     assert fresh_agent.list_record_ids("evaluation") == []
-    assert fresh_eval.list_record_ids("evaluation") == [rec["evaluation"].evaluation_id]
+    assert not fresh_agent.has_object(eval_note.digest)
+    assert fresh_eval.has_object(eval_note.digest)
+    assert set(fresh_eval.list_record_ids("evaluation")) == {
+        base_ev.evaluation_id,
+        pinned_ev.evaluation_id,
+    }
 
     rr = replay_run(fresh_agent, "diaz-roundtrip")
     assert rr["external_calls"] == 0
@@ -393,7 +470,7 @@ def test_bundle_round_trip_offline_tamper_refusal_and_reanalysis_diff(tmp_path, 
     assert bad_agent.list_record_ids("run") == []
     assert bad_eval.list_record_ids("evaluation") == []
 
-    orig_id = rec["evaluation"].evaluation_id
+    orig_id = base_ev.evaluation_id
     orig_ev = fresh_eval.get_record("evaluation", orig_id)
     assert isinstance(orig_ev, Evaluation)
     orig_before = canonical_bytes(orig_ev.to_json())
@@ -422,7 +499,7 @@ def test_bundle_round_trip_offline_tamper_refusal_and_reanalysis_diff(tmp_path, 
 # ---------------------------------------------------- Item 3: Fork, invalidation, taxonomy
 
 
-def test_fork_before_disputed_decision_invalidates_downstream_and_preserves_parent(tmp_path):
+def test_fork_before_disputed_decision_invalidates_downstream_and_round_trips(tmp_path):
     case = _case()
     store = Store(tmp_path / "agent", clock=LogicalClock())
     ev_store = Store(tmp_path / "eval", clock=LogicalClock(), allowed_visibility=("evaluator",))
@@ -462,8 +539,17 @@ def test_fork_before_disputed_decision_invalidates_downstream_and_preserves_pare
     assert replay_run(store, "parent-disputed")["external_calls"] == 0
     assert replay_run(store, "child-corrected")["external_calls"] == 0
 
-    assert parent["decision_invocation"] in forked["invalidated_invocations"]
-    assert parent["summary_invocation"] in forked["invalidated_invocations"]
+    # Verify ForkDeclaration record on disk records invalidated invocations (kills M05).
+    decl = store.get_record("fork", forked["fork_declaration_digest"])
+    assert isinstance(decl, ForkDeclaration)
+    assert decl.invalidated == forked["invalidated_invocations"]
+    assert parent["decision_invocation"] in decl.invalidated
+    assert parent["summary_invocation"] in decl.invalidated
+
+    # Child frontier contains no duplicate job receipts.
+    final_cp = store.checkpoint(forked["final_checkpoint"])
+    assert len(final_cp.frontier) == len(set(final_cp.frontier)) == 3
+
     child_view = RunView(store, "child-corrected")
     assert not child_view.can_see(parent["claim_digest"])
     assert not child_view.can_see(parent["line_references_digest"])
@@ -475,6 +561,22 @@ def test_fork_before_disputed_decision_invalidates_downstream_and_preserves_pare
     assert forked["evaluation"].assignments["claim.01.identity"] == "identified"
     assert forked["evaluation"].metrics["accurate"] == "1"
 
+    # Cross-stage verification: fork_vte_run -> export_bundle -> import_bundle -> replay / RunView.
+    fork_bundle = tmp_path / "fork.bundle"
+    export_bundle(
+        store, ["child-corrected"], fork_bundle, profile="evaluator", evaluator_store=ev_store
+    )
+    imp_agent = Store(tmp_path / "imp-agent", clock=LogicalClock())
+    imp_eval = Store(tmp_path / "imp-eval", clock=LogicalClock(), allowed_visibility=("evaluator",))
+    imp_rep = import_bundle(fork_bundle, imp_agent, evaluator_store=imp_eval)
+    assert imp_rep.exact_replay is True
+    assert imp_rep.ancestors == {"parent-disputed": forked["visibility_cut"]["parent-disputed"]}
+    assert replay_run(imp_agent, "child-corrected")["external_calls"] == 0
+    imp_view = RunView(imp_agent, "child-corrected")
+    assert imp_view.can_see(sha256_digest(jobs["j0001"][1]))
+    assert not imp_view.can_see(parent["claim_digest"])
+
+    # Operation taxonomy explicitly distinguishes all 5 operations (kills M06).
     ops = summarize_operations(
         fresh_executions=0,
         offline_replays=2,
@@ -489,8 +591,76 @@ def test_fork_before_disputed_decision_invalidates_downstream_and_preserves_pare
         "same_policy_resume",
         "explicit_fork",
     }
+    assert OPERATION_TAXONOMY["offline_replay"]["counts_as_scientific_run"] is False
+    assert OPERATION_TAXONOMY["deterministic_reanalysis"]["counts_as_scientific_run"] is False
+    assert OPERATION_TAXONOMY["same_policy_resume"]["counts_as_scientific_run"] is False
+    assert OPERATION_TAXONOMY["explicit_fork"]["counts_as_scientific_run"] is False
+    assert OPERATION_TAXONOMY["fresh_execution"]["counts_as_scientific_run"] is True
     assert ops["regrading_counted_as_scientific_run"] is False
     assert ops["scientific_runs_counted"] == 0
+
+
+def test_fork_refuses_fault_plan_and_never_forges_unexecuted_cache_hit(tmp_path):
+    case = _case()
+    store = Store(tmp_path / "agent", clock=LogicalClock())
+    ev_store = Store(tmp_path / "eval", clock=LogicalClock(), allowed_visibility=("evaluator",))
+    jobs = _two_job_outputs()
+    claim = VteClaim(
+        case_id=case.manifest.case_id, states=(_state(1, "A2", "3.266", "j0001", "pi,pi*"),)
+    )
+    parent = record_synthetic_vte_run(
+        store, ev_store, run_id="fault-parent", case=case, jobs=jobs, claim=claim
+    )
+
+    # Fault-plan parent run must be refused on fork.
+    run_rec = store.run_record("fault-parent")
+    faulted = Run.new(
+        run_id="fault-parent-copy",
+        experiment_id=run_rec.experiment_id,
+        task=run_rec.task,
+        config={
+            **run_rec.config,
+            "fault_plan": {"id": "kill-nevpt2", "sha256": "sha256:" + "1" * 64},
+        },
+        quota_id=run_rec.quota_id,
+        created_at=store.clock.now(),
+        labels=run_rec.labels,
+    )
+    store.put_record(faulted)
+    with pytest.raises(ForkError, match="fault plan"):
+        fork_vte_run(
+            store,
+            ev_store,
+            "fault-parent-copy",
+            parent["pre_decision_checkpoint"],
+            new_run_id="fault-child",
+            case=case,
+            new_claim=claim,
+            intervention={"kind": "decision-policy-change", "to_policy": "other"},
+            reason="should fail",
+        )
+
+    # Unexecuted parent job (executed_here=False, cache_hit=False) must NOT become cache_hit=True.
+    j1_inv = parent["job_invocations"]["j0001"]
+    rec_path = store.root / "records" / "invocation" / f"{j1_inv}.json"
+    inv_data = json.loads(rec_path.read_bytes())
+    inv_data["metadata"]["executed_here"] = False
+    inv_data["metadata"]["cache_hit"] = False
+    rec_path.write_bytes(canonical_bytes(inv_data))
+
+    child = fork_vte_run(
+        store,
+        ev_store,
+        "fault-parent",
+        parent["pre_decision_checkpoint"],
+        new_run_id="unexec-child",
+        case=case,
+        new_claim=claim,
+        intervention={"kind": "decision-policy-change", "to_policy": "other"},
+        reason="verify unexecuted job stays unexecuted",
+    )
+    assert child["evaluation"].assignments["claim.01"] == "unsupported"
+    assert child["evaluation"].metrics["claim.01.reason"] == "job_not_executed"
 
 
 # ------------------------------------------------ Item 4: Huddles mock, crash dedup, gate
@@ -499,6 +669,7 @@ def test_fork_before_disputed_decision_invalidates_downstream_and_preserves_pare
 def test_huddles_packet_dedup_crash_recovery_reviewer_vs_project_gate(tmp_path):
     case = _case()
     ref_bytes = (case.root / case.manifest.references.path).read_bytes()
+    ref_dict = json.loads(ref_bytes)
     protected = [ref_bytes, case.manifest.references.sha256]
 
     packet = build_review_packet(
@@ -527,18 +698,25 @@ def test_huddles_packet_dedup_crash_recovery_reviewer_vs_project_gate(tmp_path):
     assert packet["dry_run"] is True
     assert packet["reviewer_action"]["can_reviewer_promote"] is False
 
-    with pytest.raises(VisibilityError):
-        build_review_packet(
-            objective=f"Leaked {case.manifest.references.sha256}",
-            run_id="child-corrected",
-            parent_run_id=None,
-            gate="questdb-vte-audit-gate",
-            evaluator_revision="vte-claims@4",
-            disputed_evidence_ids=[],
-            costs={"agent_cost_usd": "0.00"},
-            replay_command="uv run onoda replay child-corrected --store s --offline",
-            protected_needles=protected,
-        )
+    # Protected leak checks catch sha256, escaped raw ref_bytes string, AND parsed ref dict.
+    for leaked_objective, leaked_summary in [
+        (f"Leaked {case.manifest.references.sha256}", {}),
+        (f"Leaked {ref_bytes.decode()}", {}),
+        ("Leaked parsed dict", {"raw_refs": ref_dict}),
+    ]:
+        with pytest.raises(VisibilityError):
+            build_review_packet(
+                objective=leaked_objective,
+                run_id="child-corrected",
+                parent_run_id=None,
+                gate="questdb-vte-audit-gate",
+                evaluator_revision="vte-claims@4",
+                disputed_evidence_ids=[],
+                costs={"agent_cost_usd": "0.00"},
+                replay_command="uv run onoda replay child-corrected --store s --offline",
+                audit_summary=leaked_summary,
+                protected_needles=protected,
+            )
 
     with pytest.raises(CapabilityError):
         LocalMockHuddles(room="https://huddles.example.com/room/1")
@@ -552,7 +730,12 @@ def test_huddles_packet_dedup_crash_recovery_reviewer_vs_project_gate(tmp_path):
         )
     assert not outbox_ack.exists()
 
+    # Even if a reviewer acts before the crashed sender retries, retry deduplicates cleanly.
     restarted = LocalMockHuddles(state_dir=room_dir, protected_needles=protected)
+    dd = packet["dedupe"]["digest"]
+    restarted.record_reviewer_action(
+        dd, reviewer="alice", action="request_evidence", note="Need lines"
+    )
     res = deliver_with_crash_recovery(
         restarted, packet, outbox_path=outbox_ack, simulate_crash_after_send=False
     )
@@ -567,40 +750,72 @@ def test_huddles_packet_dedup_crash_recovery_reviewer_vs_project_gate(tmp_path):
     with pytest.raises(IntegrityError):
         restarted.deliver(mutated)
 
-    dd = packet["dedupe"]["digest"]
-    restarted.record_reviewer_action(
-        dd, reviewer="alice", action="request_evidence", note="Need lines"
-    )
     restarted.record_reviewer_action(dd, reviewer="alice", action="reject", note="Pending fix")
     accepted = restarted.record_reviewer_action(dd, reviewer="alice", action="accept_audit")
     assert accepted.promoted is False
     with pytest.raises(CapabilityError):
         restarted.record_reviewer_action(dd, reviewer="alice", action="promote")
 
-    stored = restarted.get_packet(dd)
-    assert stored is not None
-    held = ProjectGate.evaluate_promotion(
-        packet=stored,
+    # Isolate synthetic=True (with controlled_comparison_complete=True) -> held (kills M10).
+    stored_synth = restarted.get_packet(dd)
+    assert stored_synth is not None
+    held_synth = ProjectGate.evaluate_promotion(
+        packet=stored_synth,
         reviewer_decision=accepted,
         false_accepts=0,
         false_success_claims=0,
-        controlled_comparison_complete=False,
+        controlled_comparison_complete=True,
     )
-    assert held.promoted is False and held.decision == "hold"
+    assert held_synth.promoted is False and held_synth.decision == "hold"
+    assert "synthetic_fixture_cannot_promote" in held_synth.reasons
 
-    rejected = ProjectGate.evaluate_promotion(
-        packet=stored,
+    # Deliver a distinct non-synthetic packet with its own bound accept_audit decision.
+    real_packet = build_review_packet(
+        objective="Controlled real audit review.",
+        run_id="real-controlled-run",
+        parent_run_id=None,
+        gate="questdb-vte-audit-gate",
+        evaluator_revision="vte-claims@4",
+        disputed_evidence_ids=[],
+        costs={"agent_cost_usd": "1.25", "solver_jobs": 2, "live_calls": 0},
+        replay_command="uv run onoda replay real-controlled-run --store s --offline",
+        synthetic=False,
+        protected_needles=protected,
+    )
+    restarted.deliver(real_packet)
+    real_dd = real_packet["dedupe"]["digest"]
+    real_accepted = restarted.record_reviewer_action(
+        real_dd, reviewer="alice", action="accept_audit"
+    )
+    stored_real = restarted.get_packet(real_dd)
+    assert stored_real is not None
+
+    # Decision from synthetic packet cannot promote real_packet (packet binding check).
+    mismatch = ProjectGate.evaluate_promotion(
+        packet=stored_real,
         reviewer_decision=accepted,
+        false_accepts=0,
+        false_success_claims=0,
+        controlled_comparison_complete=True,
+    )
+    assert mismatch.promoted is False and mismatch.decision == "reject"
+    assert "reviewer_decision_packet_mismatch" in mismatch.reasons
+
+    # Isolate false_accepts=5 on non-synthetic packet -> rejected with exact reason (kills M11).
+    rejected = ProjectGate.evaluate_promotion(
+        packet=stored_real,
+        reviewer_decision=real_accepted,
         false_accepts=5,
         false_success_claims=0,
         controlled_comparison_complete=True,
     )
     assert rejected.promoted is False and rejected.decision == "reject"
+    assert "audit_false_accepts:5" in rejected.reasons
 
-    real_packet = {**packet, "synthetic": False}
+    # Non-synthetic controlled pass with bound accept_audit + 0 false accepts promotes.
     promoted = ProjectGate.evaluate_promotion(
-        packet=real_packet,
-        reviewer_decision=accepted,
+        packet=stored_real,
+        reviewer_decision=real_accepted,
         false_accepts=0,
         false_success_claims=0,
         controlled_comparison_complete=True,
@@ -608,8 +823,22 @@ def test_huddles_packet_dedup_crash_recovery_reviewer_vs_project_gate(tmp_path):
     )
     assert promoted.promoted is True and promoted.decision == "promote"
 
+    # Subsequent reject invalidates stale accept_audit decision.
+    restarted.record_reviewer_action(real_dd, reviewer="alice", action="reject", note="Found issue")
+    stored_after_reject = restarted.get_packet(real_dd)
+    assert stored_after_reject is not None
+    stale = ProjectGate.evaluate_promotion(
+        packet=stored_after_reject,
+        reviewer_decision=real_accepted,
+        false_accepts=0,
+        false_success_claims=0,
+        controlled_comparison_complete=True,
+    )
+    assert stale.promoted is False and stale.decision == "reject"
+    assert "stale_reviewer_decision" in stale.reasons
 
-def test_cli_import_evaluator_store_and_vte_reanalyze(tmp_path, capsys):
+
+def test_cli_import_evaluator_store_and_vte_reanalyze_and_dry_run_script(tmp_path, capsys):
     case = _case()
     src_agent = Store(tmp_path / "src-agent", clock=LogicalClock())
     src_eval = Store(tmp_path / "src-eval", clock=LogicalClock(), allowed_visibility=("evaluator",))
@@ -679,3 +908,30 @@ def test_cli_import_evaluator_store_and_vte_reanalyze(tmp_path, capsys):
     assert out["original"]["coverage"] == "2"
     assert out["reanalyzed"]["coverage"] == "1"
     assert out["counts_as_scientific_run"] is False
+
+    # Non-VTE run raises OnodaError instead of KeyError.
+    non_vte = Store(tmp_path / "non-vte", clock=LogicalClock())
+    non_vte.put_record(
+        Run.new(
+            run_id="r-other",
+            experiment_id="e",
+            task="t",
+            config={"mode": "fixture"},
+            quota_id="q",
+            created_at=non_vte.clock.now(),
+        )
+    )
+    with pytest.raises(OnodaError, match="not a VTE run"):
+        reanalyze_vte_run(non_vte, src_eval, "r-other", case)
+
+    # Exercise scripts/vte_huddles_dry_run.py end-to-end.
+    spec = importlib.util.spec_from_file_location("vte_huddles_dry_run", DRY_RUN_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    dry_out = mod.run_dry_run(tmp_path / "dry-run-work")
+    assert dry_out["fresh_round_trip"]["exact_replay"] is True
+    assert dry_out["corrupted_bundle_refusal"]["refused"] is True
+    assert dry_out["fork_invalidation"]["invalidated_artifacts_hidden_from_child_view"] is True
+    assert dry_out["huddles_delivery"]["unique_packets_in_room"] == 1
+    assert dry_out["huddles_delivery"]["project_gate_decision"]["decision"] == "hold"

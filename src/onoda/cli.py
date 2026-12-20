@@ -616,6 +616,8 @@ def cmd_vte_reanalyze(a) -> Any:
     store = _store(a.store)
     ev_store = _store(a.evaluator_store, evaluator=True)
     run = store.run_record(a.run_id)
+    if run.config.get("task_kind") != "vte":
+        raise OnodaError(f"run {a.run_id} is not a VTE run")
     case = _vte_case(run.config["case_id"], a.cases_root)
     original = _latest_vte_evaluation(ev_store, a.run_id)
     reanalyzed = reanalyze_vte_run(store, ev_store, a.run_id, case, grader_revision=a.revision)
