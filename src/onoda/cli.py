@@ -95,7 +95,8 @@ def cmd_export(a) -> Any:
 def cmd_import(a) -> Any:
     from onoda.portability import import_bundle
 
-    report = import_bundle(Path(a.bundle), _store(a.store))
+    ev_store = _store(a.evaluator_store, evaluator=True) if a.evaluator_store else None
+    report = import_bundle(Path(a.bundle), _store(a.store), evaluator_store=ev_store)
     return {
         "bundle_digest": report.bundle_digest,
         "profile": report.profile,
@@ -606,6 +607,19 @@ def cmd_vte_evidence_check(a) -> Any:
     except (OSError, ValueError, RecursionError) as exc:
         raise OnodaError(f"cannot read evidence packet/output: {exc}") from exc
     return check_packet(packet, data)
+
+
+def cmd_vte_reanalyze(a) -> Any:
+    from onoda.adapters.pi.vte import _latest_vte_evaluation
+    from onoda.adapters.pi.vte_review import diff_vte_evaluations, reanalyze_vte_run
+
+    store = _store(a.store)
+    ev_store = _store(a.evaluator_store, evaluator=True)
+    run = store.run_record(a.run_id)
+    case = _vte_case(run.config["case_id"], a.cases_root)
+    original = _latest_vte_evaluation(ev_store, a.run_id)
+    reanalyzed = reanalyze_vte_run(store, ev_store, a.run_id, case, grader_revision=a.revision)
+    return diff_vte_evaluations(original, reanalyzed)
 
 
 def cmd_vte_memory_shadow(a) -> Any:
@@ -1150,6 +1164,10 @@ def build_parser() -> argparse.ArgumentParser:
     im = sub.add_parser("import")
     im.add_argument("bundle")
     im.add_argument("--store", required=True)
+    im.add_argument(
+        "--evaluator-store",
+        help="separate evaluator-only store for evaluation records and evaluator artifacts",
+    )
     im.set_defaults(func=cmd_import)
 
     ins = sub.add_parser("inspect")
@@ -1437,6 +1455,21 @@ def build_parser() -> argparse.ArgumentParser:
     va.add_argument("--run-stores", help="parallel layout: DIR/<run>/store per run")
     va.add_argument("--cases-root", help="VTE cases (default cases-dev/questdb)")
     va.set_defaults(func=cmd_vte_audit)
+    vrz = vt.add_parser(
+        "reanalyze",
+        help="deterministically reanalyze a recorded VTE run under a changed grader revision "
+        "and emit a verdict diff without overwriting the original evaluation",
+    )
+    vrz.add_argument("run_id")
+    vrz.add_argument("--store", required=True)
+    vrz.add_argument("--evaluator-store", required=True)
+    vrz.add_argument(
+        "--revision",
+        default="3-strict-character",
+        choices=["3-strict-character", "4-unique-job"],
+    )
+    vrz.add_argument("--cases-root", help="VTE cases (default cases-dev/questdb)")
+    vrz.set_defaults(func=cmd_vte_reanalyze)
     vs = vt.add_parser(
         "shadow",
         help="ask a System One model (Jev, Clef) which ladder rule each job of a run calls for; "

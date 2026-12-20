@@ -102,6 +102,7 @@ _SKIP_KEYS = frozenset(
         "started_at",
         "finished_at",
         "created_at",
+        "binary_sha256",  # external solver binary fingerprint, not a stored object
     }
 )
 _INVOCATION_KEYS = frozenset({"frontier", "parents", "derived_from"})
@@ -1023,11 +1024,30 @@ def import_bundle(
     bundle: str | os.PathLike[str],
     store: Store,
     *,
+    evaluator_store: Store | None = None,
     max_files: int = 100_000,
     max_bytes: int = 1 << 30,
     max_expansion_ratio: int = 100,
 ) -> ImportReport:
-    """Validate a bundle completely, then copy its data into `store`. Data-only."""
+    """Validate a bundle completely, then copy its data into `store`. Data-only.
+
+    When `evaluator_store` is provided, evaluator-only artifacts and `Evaluation`
+    records route there instead of `store`, keeping `store` strictly agent-visible.
+    """
+    if evaluator_store is not None and (
+        "agent" in evaluator_store.allowed_visibility
+        or "evaluator" not in evaluator_store.allowed_visibility
+    ):
+        raise VisibilityError("evaluator_store must accept evaluator visibility only")
+
+    def _target(kind: str, rec: Record) -> Store:
+        if evaluator_store is not None and (
+            kind == "evaluation"
+            or (isinstance(rec, ArtifactDescriptor) and rec.visibility == "evaluator")
+        ):
+            return evaluator_store
+        return store
+
     bundle = Path(bundle)
     if bundle.is_dir():
         files = _read_dir(bundle, max_files, max_bytes)
@@ -1077,9 +1097,10 @@ def import_bundle(
                 if not present and ref not in omissions:
                     raise ImportRejected(f"journal {run_id} event {e.seq} references missing {ref}")
     for (kind, _), rec in sorted(records.items()):
-        if isinstance(rec, ArtifactDescriptor) and rec.visibility not in store.allowed_visibility:
+        target = _target(kind, rec)
+        if isinstance(rec, ArtifactDescriptor) and rec.visibility not in target.allowed_visibility:
             raise VisibilityError(f"this store does not accept {rec.visibility!r} artifact")
-        if kind == "evaluation" and "evaluator" not in store.allowed_visibility:
+        if kind == "evaluation" and "evaluator" not in target.allowed_visibility:
             raise VisibilityError("evaluation records need an evaluator-authorized store")
     for run_id in journals:
         existing = store._journal_path(run_id)
@@ -1099,7 +1120,7 @@ def import_bundle(
     for digest in sorted(objects):
         desc = records[("artifact", digest)]
         assert isinstance(desc, ArtifactDescriptor)
-        got = store.put_bytes(
+        got = _target("artifact", desc).put_bytes(
             files[_object_file(digest)],
             media_type=desc.media_type,
             visibility=desc.visibility,
@@ -1113,7 +1134,7 @@ def import_bundle(
             raise IntegrityError(f"descriptor for {digest} conflicts with the store")
     for (kind, record_id), rec in sorted(records.items()):
         if not (kind == "artifact" and record_id in objects):
-            store.put_record(rec)
+            _target(kind, rec).put_record(rec)
     for run_id in sorted(journals):
         _write_journal(store, run_id, files[f"events/{run_id}.jsonl"])
         store.events(run_id)  # re-verify the chain through the store's own reader

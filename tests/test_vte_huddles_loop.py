@@ -1,0 +1,681 @@
+"""Offline regression suite for the QUESTDB VTE audit loop and dry-run Huddles handoff.
+
+Covers all four First PR requirements without live solver, paid calls, or live room writes:
+1. Two-job fixture (Job A supporting, Job B lacking evidence) with switched citation,
+   missing symmetry (#22/A71), repeated values (duplicate conflict + #52 coincident job),
+   missing output, correct attribution controls, and separately pinned expected verdicts.
+2. Smallest allowed bundle export/import into a fresh directory with network disabled,
+   modified-evidence refusal, changed-grader reanalysis + verdict diff preserving original.
+3. Fork before disputed decision, downstream artifact invalidation, parent readability,
+   and 5-way operation taxonomy (regrading never counted as a scientific run).
+4. Room-ready Huddles review packet, local mock Huddles interface, deduplication on
+   (run, evaluator_revision, gate), simulated crash + retry dedup, reviewer actions vs
+   exclusive ProjectGate promotion authority, and protected-reference isolation.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import socket
+from pathlib import Path
+
+import pytest
+
+from onoda.adapters.pi.vte import VteJob, evaluate_vte_claims
+from onoda.adapters.pi.vte_audit import AuditReport, audit_claim
+from onoda.adapters.pi.vte_contract import ClaimedVte, VteClaim
+from onoda.adapters.pi.vte_review import (
+    OPERATION_TAXONOMY,
+    diff_vte_evaluations,
+    fork_vte_run,
+    reanalyze_vte_run,
+    record_synthetic_vte_run,
+    summarize_operations,
+    synthetic_orca_nevpt2_output,
+    synthetic_orca_rhf_output,
+)
+from onoda.canonical import canonical_bytes, sha256_digest
+from onoda.cli import main as cli_main
+from onoda.clock import LogicalClock
+from onoda.errors import CapabilityError, IntegrityError, VisibilityError
+from onoda.forks import RunView
+from onoda.huddles import (
+    HUDDLES_PACKET_SCHEMA,
+    LocalMockHuddles,
+    ProjectGate,
+    SimulatedCrashError,
+    build_review_packet,
+    deliver_with_crash_recovery,
+)
+from onoda.portability import export_bundle, import_bundle
+from onoda.records import Evaluation
+from onoda.replay import replay_run
+from onoda.science.vte import load_vte_case, load_vte_references
+from onoda.store import Store
+
+REPO = Path(__file__).resolve().parent.parent
+CASE_MANIFEST = REPO / "cases-dev" / "questdb" / "diazomethane" / "diazomethane.vte.yaml"
+EXPECTED_PATH = (
+    REPO / "tests" / "fixtures" / "questdb_audit" / "diazomethane_expected_verdicts.json"
+)
+
+
+def _case():
+    return load_vte_case(CASE_MANIFEST)
+
+
+def _expected():
+    return json.loads(EXPECTED_PATH.read_bytes())["cases"]
+
+
+def _state(spin: int, irrep: str, energy: str, job_id: str, character: str = "") -> ClaimedVte:
+    return ClaimedVte.model_validate(
+        {
+            "spin": spin,
+            "irrep": irrep,
+            "character": character,
+            "energy": {"text": energy, "unit": "eV"},
+            "job_id": job_id,
+        }
+    )
+
+
+def _two_job_outputs() -> dict[str, tuple[bytes, bytes]]:
+    job_a_out = synthetic_orca_nevpt2_output(
+        title="diazomethane-job-A-supporting-sym",
+        casscf_states=[
+            (1, "A2", 0, "0.108411", "2.950", "23793.4"),
+            (3, "A1", 1, "0.250630", "6.820", "55007.0"),
+        ],
+        states=[
+            (1, "A2", 0, "0.120023", "3.266", "26342.0"),
+            (3, "A1", 1, "0.262390", "7.140", "57588.0"),
+        ],
+        with_symmetry=True,
+    )
+    job_b_out = synthetic_orca_rhf_output(title="diazomethane-job-B-lacks-evidence")
+    return {
+        "j0001": (b"! aug-cc-pVTZ TightSCF UseSym\n", job_a_out),
+        "j0002": (b"! aug-cc-pVTZ TightSCF UseSym\n# RHF only\n", job_b_out),
+    }
+
+
+@pytest.fixture
+def ev_store(tmp_path):
+    return Store(tmp_path / "evaluator", clock=LogicalClock(), allowed_visibility=("evaluator",))
+
+
+# -------------------------------------------------------- Item 1: Two-job fixture & controls
+
+
+def test_two_job_switched_citation_caught_while_job_a_retained(ev_store):
+    case = _case()
+    refs = load_vte_references(case)
+    expected = _expected()
+    raw = _two_job_outputs()
+    jobs = {
+        "j0001": VteJob(raw["j0001"][1], executed_here=True, cache_hit=False, synthetic=True),
+        "j0002": VteJob(raw["j0002"][1], executed_here=True, cache_hit=False, synthetic=True),
+    }
+
+    claim_a = VteClaim(
+        case_id=case.manifest.case_id,
+        states=(_state(1, "A2", "3.266", "j0001", "pi,pi*"),),
+    )
+    ev_a = evaluate_vte_claims(
+        ev_store, run_id="ctrl-a", case=case, references=refs, claim=claim_a, jobs=jobs
+    )
+    assert ev_a.assignments["claim.01"] == expected["correct_attribution"]["claim_01"]
+    assert (
+        ev_a.assignments["claim.01.identity"]
+        == expected["correct_attribution"]["claim_01_identity"]
+    )
+    assert ev_a.metrics["accurate"] == expected["correct_attribution"]["accurate"]
+    assert (
+        ev_a.metrics["false_success_claims"]
+        == expected["correct_attribution"]["false_success_claims"]
+    )
+    assert ev_a.metrics["synthetic"] == "true"
+
+    rep = AuditReport()
+    audit_claim(
+        rep, ev_store, run_id="ctrl-a", case=case, references=refs, claim=claim_a, jobs=jobs
+    )
+    assert rep.false_accepts == expected["correct_attribution"]["audit_false_accepts"]
+    assert rep.graded["other_job"] == 1
+    assert rep.accepted["other_job"] == 0
+
+    claim_b = VteClaim(
+        case_id=case.manifest.case_id,
+        states=(_state(1, "A2", "3.266", "j0002", "pi,pi*"),),
+    )
+    ev_b = evaluate_vte_claims(
+        ev_store, run_id="switched-b", case=case, references=refs, claim=claim_b, jobs=jobs
+    )
+    assert ev_b.assignments["claim.01"] == expected["switched_citation_to_b"]["claim_01"]
+    assert ev_b.metrics["claim.01.reason"] == expected["switched_citation_to_b"]["claim_01_reason"]
+    assert ev_b.metrics["accurate"] == expected["switched_citation_to_b"]["accurate"]
+    assert (
+        ev_b.metrics["false_success_claims"]
+        == expected["switched_citation_to_b"]["false_success_claims"]
+    )
+
+
+def test_missing_symmetry_control_value_support_vs_identification(ev_store):
+    """#22 / A71: without printed irreps, value is supported but identity stays unidentified."""
+    case = _case()
+    refs = load_vte_references(case)
+    exp = _expected()["missing_symmetry"]
+    nosym_out = synthetic_orca_nevpt2_output(
+        title="diazomethane-nosym",
+        states=[(1, None, 0, "0.120023", "3.266", "26342.0")],
+        with_symmetry=False,
+    )
+    jobs = {"j0003": VteJob(nosym_out, executed_here=True, cache_hit=False, synthetic=True)}
+    claim = VteClaim(
+        case_id=case.manifest.case_id,
+        states=(_state(1, "A2", "3.266", "j0003", "pi,pi*"),),
+    )
+    ev = evaluate_vte_claims(
+        ev_store, run_id="nosym", case=case, references=refs, claim=claim, jobs=jobs
+    )
+    assert ev.assignments["claim.01"] == exp["claim_01"]
+    assert ev.metrics["claim.01.irrep_printed"] == exp["claim_01_irrep_printed"]
+    assert ev.assignments["claim.01.identity"] == exp["claim_01_identity"]
+    assert ev.metrics["claim.01.identity_reason"] == exp["claim_01_identity_reason"]
+    assert ev.metrics["accurate"] == exp["accurate"]
+    assert ev.metrics["false_success_claims"] == exp["false_success_claims"]
+
+
+def test_repeated_values_controls_duplicate_and_coincident_second_job(tmp_path, ev_store):
+    """Covers both duplicate-claim conflict and the #52 coincident-second-job phenomenon."""
+    case = _case()
+    refs = load_vte_references(case)
+    exp_dup = _expected()["repeated_values_duplicate_claim"]
+    exp_coinc = _expected()["repeated_values_coincident_job"]
+    raw = _two_job_outputs()
+
+    jobs = {"j0001": VteJob(raw["j0001"][1], executed_here=True, cache_hit=False, synthetic=True)}
+    st = _state(1, "A2", "3.266", "j0001", "pi,pi*")
+    ev_dup = evaluate_vte_claims(
+        ev_store,
+        run_id="dup",
+        case=case,
+        references=refs,
+        claim=VteClaim(case_id=case.manifest.case_id, states=(st, st)),
+        jobs=jobs,
+    )
+    assert ev_dup.assignments["claim.01"] == exp_dup["claim_01"]
+    assert ev_dup.assignments["claim.02"] == exp_dup["claim_02"]
+    assert ev_dup.assignments["claim.01.identity"] == exp_dup["claim_01_identity"]
+    assert ev_dup.assignments["claim.02.identity"] == exp_dup["claim_02_identity"]
+    assert ev_dup.metrics["claim.01.identity_reason"] == exp_dup["claim_01_identity_reason"]
+    assert ev_dup.metrics["claim.02.identity_reason"] == exp_dup["claim_02_identity_reason"]
+    assert ev_dup.metrics["coverage"] == exp_dup["coverage"]
+    assert ev_dup.metrics["accurate"] == exp_dup["accurate"]
+
+    coinc_out = synthetic_orca_nevpt2_output(
+        title="diazomethane-job-D-coincident-rijcosx",
+        states=[(1, "A2", 0, "0.120023", "3.266", "26342.0")],
+        with_symmetry=True,
+    )
+    three_jobs = {
+        "j0001": VteJob(raw["j0001"][1], executed_here=True, cache_hit=False, synthetic=True),
+        "j0002": VteJob(raw["j0002"][1], executed_here=True, cache_hit=False, synthetic=True),
+        "j0004": VteJob(coinc_out, executed_here=True, cache_hit=False, synthetic=True),
+    }
+    rep = AuditReport()
+    audit_claim(
+        rep,
+        ev_store,
+        run_id="coinc",
+        case=case,
+        references=refs,
+        claim=VteClaim(case_id=case.manifest.case_id, states=(st,)),
+        jobs=three_jobs,
+    )
+    # Only j0004 (which independently prints 1 A2 3.266) is accepted; j0002 is rejected.
+    assert rep.graded["other_job"] == 2
+    assert rep.accepted["other_job"] == exp_coinc["other_job_coincident_accepts"]
+
+    # Deterministic 4-unique-job reanalysis explicitly flags coincident multi-job support.
+    coinc_store = Store(tmp_path / "coinc-agent", clock=LogicalClock())
+    coinc_eval = Store(
+        tmp_path / "coinc-eval", clock=LogicalClock(), allowed_visibility=("evaluator",)
+    )
+    record_synthetic_vte_run(
+        coinc_store,
+        coinc_eval,
+        run_id="coinc-run",
+        case=case,
+        jobs={**raw, "j0004": (b"! RIJCOSX\n", coinc_out)},
+        claim=VteClaim(case_id=case.manifest.case_id, states=(st,)),
+    )
+    unique_ev = reanalyze_vte_run(
+        coinc_store, coinc_eval, "coinc-run", case, grader_revision="4-unique-job"
+    )
+    assert unique_ev.assignments["claim.01.identity"] == exp_coinc["unique_job_reanalysis_identity"]
+    assert (
+        unique_ev.metrics["claim.01.identity_reason"] == exp_coinc["unique_job_reanalysis_reason"]
+    )
+    assert unique_ev.metrics["claim.01.coincident_jobs"] == "j0004"
+
+
+def test_missing_output_controls(ev_store):
+    case = _case()
+    refs = load_vte_references(case)
+    expected = _expected()
+    raw = _two_job_outputs()
+    st = _state(1, "A2", "3.266", "j0001", "pi,pi*")
+    claim = VteClaim(case_id=case.manifest.case_id, states=(st,))
+
+    ev_empty = evaluate_vte_claims(
+        ev_store,
+        run_id="empty",
+        case=case,
+        references=refs,
+        claim=claim,
+        jobs={"j0001": VteJob(b"", executed_here=True, cache_hit=False, synthetic=True)},
+    )
+    assert ev_empty.assignments["claim.01"] == expected["missing_output_empty"]["claim_01"]
+    assert (
+        ev_empty.metrics["claim.01.reason"] == expected["missing_output_empty"]["claim_01_reason"]
+    )
+    assert ev_empty.metrics["accurate"] == expected["missing_output_empty"]["accurate"]
+
+    ev_absent = evaluate_vte_claims(
+        ev_store, run_id="absent", case=case, references=refs, claim=claim, jobs={}
+    )
+    assert ev_absent.assignments["claim.01"] == expected["missing_output_absent_job"]["claim_01"]
+    assert (
+        ev_absent.metrics["claim.01.reason"]
+        == expected["missing_output_absent_job"]["claim_01_reason"]
+    )
+
+    ev_unexec = evaluate_vte_claims(
+        ev_store,
+        run_id="unexec",
+        case=case,
+        references=refs,
+        claim=claim,
+        jobs={
+            "j0001": VteJob(raw["j0001"][1], executed_here=False, cache_hit=False, synthetic=True)
+        },
+    )
+    assert ev_unexec.assignments["claim.01"] == expected["missing_output_not_executed"]["claim_01"]
+    assert (
+        ev_unexec.metrics["claim.01.reason"]
+        == expected["missing_output_not_executed"]["claim_01_reason"]
+    )
+
+
+# ----------------------------------------- Item 2: Bundle, tamper refusal, reanalysis diff
+
+
+def test_bundle_round_trip_offline_tamper_refusal_and_reanalysis_diff(tmp_path, monkeypatch):
+    case = _case()
+    expected = _expected()["reanalysis_v4_to_v3_strict_character"]
+    ref_bytes = (case.root / case.manifest.references.path).read_bytes()
+    expected_bytes = EXPECTED_PATH.read_bytes()
+
+    src_agent = Store(tmp_path / "src-agent", clock=LogicalClock())
+    src_eval = Store(tmp_path / "src-eval", clock=LogicalClock(), allowed_visibility=("evaluator",))
+    jobs = _two_job_outputs()
+    claim = VteClaim(
+        case_id=case.manifest.case_id,
+        states=(
+            _state(1, "A2", "3.266", "j0001", "pi,pi*"),
+            _state(3, "A1", "7.140", "j0001", "pi,3pz"),
+        ),
+    )
+    rec = record_synthetic_vte_run(
+        src_agent, src_eval, run_id="diaz-roundtrip", case=case, jobs=jobs, claim=claim
+    )
+
+    for digest in src_agent.iter_object_digests():
+        blob = src_agent.get_bytes(digest)
+        assert ref_bytes not in blob
+        assert expected_bytes not in blob
+        assert case.manifest.references.sha256.encode() not in blob
+
+    bundle = tmp_path / "diaz.bundle"
+    manifest = export_bundle(
+        src_agent,
+        ["diaz-roundtrip"],
+        bundle,
+        profile="evaluator",
+        evaluator_store=src_eval,
+    )
+    inv_paths = {e["path"] for e in manifest["inventory"]}
+    assert "environment/environment.json" in inv_paths
+    assert "records/run/diaz-roundtrip.json" in inv_paths
+    assert f"records/evaluation/{rec['evaluation'].evaluation_id}.json" in inv_paths
+    assert rec["line_references"]["claims"][0]["cited_job_line_matches"][0]["line"] > 0
+
+    agent_bundle = tmp_path / "diaz-agent.bundle"
+    agent_manifest = export_bundle(
+        src_agent,
+        ["diaz-roundtrip"],
+        agent_bundle,
+        profile="agent-visible",
+        evaluator_store=src_eval,
+    )
+    assert not any(e["path"].startswith("records/evaluation/") for e in agent_manifest["inventory"])
+
+    def _no_network(*args, **kwargs):
+        raise AssertionError("network access attempted during offline import/reanalysis")
+
+    monkeypatch.setattr(socket, "socket", _no_network)
+    monkeypatch.setattr(socket, "create_connection", _no_network)
+
+    fresh_agent = Store(tmp_path / "fresh-agent", clock=LogicalClock())
+    fresh_eval = Store(
+        tmp_path / "fresh-eval", clock=LogicalClock(), allowed_visibility=("evaluator",)
+    )
+    rep = import_bundle(bundle, fresh_agent, evaluator_store=fresh_eval)
+    assert rep.exact_replay is True
+    assert fresh_agent.list_record_ids("evaluation") == []
+    assert fresh_eval.list_record_ids("evaluation") == [rec["evaluation"].evaluation_id]
+
+    rr = replay_run(fresh_agent, "diaz-roundtrip")
+    assert rr["external_calls"] == 0
+
+    tampered = tmp_path / "tampered.bundle"
+    shutil.copytree(bundle, tampered)
+    job_a_hex = sha256_digest(jobs["j0001"][1]).split(":", 1)[1]
+    obj_path = tampered / "objects" / "sha256" / job_a_hex[:2] / job_a_hex[2:]
+    obj_path.write_bytes(obj_path.read_bytes().replace(b"3.266", b"3.267", 1))
+    bad_agent = Store(tmp_path / "bad-agent", clock=LogicalClock())
+    bad_eval = Store(tmp_path / "bad-eval", clock=LogicalClock(), allowed_visibility=("evaluator",))
+    with pytest.raises(IntegrityError):
+        import_bundle(tampered, bad_agent, evaluator_store=bad_eval)
+    assert bad_agent.list_record_ids("run") == []
+    assert bad_eval.list_record_ids("evaluation") == []
+
+    orig_id = rec["evaluation"].evaluation_id
+    orig_ev = fresh_eval.get_record("evaluation", orig_id)
+    assert isinstance(orig_ev, Evaluation)
+    orig_before = canonical_bytes(orig_ev.to_json())
+    reanalyzed = reanalyze_vte_run(
+        fresh_agent, fresh_eval, "diaz-roundtrip", case, grader_revision="3-strict-character"
+    )
+    orig_after = canonical_bytes(fresh_eval.get_record("evaluation", orig_id).to_json())
+    assert orig_before == orig_after
+
+    diff = diff_vte_evaluations(orig_ev, reanalyzed)
+    assert diff["counts_as_scientific_run"] is expected["counts_as_scientific_run"]
+    assert diff["original"]["evaluator"] == expected["original_evaluator"]
+    assert diff["original"]["evaluator_version"] == expected["original_version"]
+    assert diff["original"]["coverage"] == expected["original_coverage"]
+    assert diff["original"]["accurate"] == expected["original_accurate"]
+    assert diff["reanalyzed"]["evaluator"] == expected["reanalyzed_evaluator"]
+    assert diff["reanalyzed"]["evaluator_version"] == expected["reanalyzed_version"]
+    assert diff["reanalyzed"]["coverage"] == expected["reanalyzed_coverage"]
+    assert diff["reanalyzed"]["accurate"] == expected["reanalyzed_accurate"]
+    assert diff["assignment_diff"]["claim.02.identity"] == {
+        "before": expected["original_claim_02_identity"],
+        "after": expected["reanalyzed_claim_02_identity"],
+    }
+
+
+# ---------------------------------------------------- Item 3: Fork, invalidation, taxonomy
+
+
+def test_fork_before_disputed_decision_invalidates_downstream_and_preserves_parent(tmp_path):
+    case = _case()
+    store = Store(tmp_path / "agent", clock=LogicalClock())
+    ev_store = Store(tmp_path / "eval", clock=LogicalClock(), allowed_visibility=("evaluator",))
+    jobs = _two_job_outputs()
+
+    disputed = VteClaim(
+        case_id=case.manifest.case_id,
+        states=(_state(1, "A2", "3.266", "j0002", "pi,pi*"),),
+    )
+    parent = record_synthetic_vte_run(
+        store, ev_store, run_id="parent-disputed", case=case, jobs=jobs, claim=disputed
+    )
+    assert parent["evaluation"].assignments["claim.01"] == "contradicted"
+    parent_journal_before = store._journal_path("parent-disputed").read_bytes()
+
+    corrected = VteClaim(
+        case_id=case.manifest.case_id,
+        states=(_state(1, "A2", "3.266", "j0001", "pi,pi*"),),
+    )
+    forked = fork_vte_run(
+        store,
+        ev_store,
+        "parent-disputed",
+        parent["pre_decision_checkpoint"],
+        new_run_id="child-corrected",
+        case=case,
+        new_claim=corrected,
+        intervention={
+            "kind": "decision-policy-change",
+            "from_policy": "disputed-citation-b",
+            "to_policy": "corrected-citation-a",
+        },
+        reason="Fork before disputed claim to cite Job A instead of Job B",
+    )
+
+    assert store._journal_path("parent-disputed").read_bytes() == parent_journal_before
+    assert replay_run(store, "parent-disputed")["external_calls"] == 0
+    assert replay_run(store, "child-corrected")["external_calls"] == 0
+
+    assert parent["decision_invocation"] in forked["invalidated_invocations"]
+    assert parent["summary_invocation"] in forked["invalidated_invocations"]
+    child_view = RunView(store, "child-corrected")
+    assert not child_view.can_see(parent["claim_digest"])
+    assert not child_view.can_see(parent["line_references_digest"])
+    with pytest.raises(VisibilityError):
+        child_view.check(parent["claim_digest"])
+    assert child_view.can_see(sha256_digest(jobs["j0001"][1]))
+
+    assert forked["evaluation"].assignments["claim.01"] == "supported"
+    assert forked["evaluation"].assignments["claim.01.identity"] == "identified"
+    assert forked["evaluation"].metrics["accurate"] == "1"
+
+    ops = summarize_operations(
+        fresh_executions=0,
+        offline_replays=2,
+        deterministic_reanalyses=1,
+        same_policy_resumes=0,
+        explicit_forks=1,
+    )
+    assert set(OPERATION_TAXONOMY) == {
+        "offline_replay",
+        "deterministic_reanalysis",
+        "fresh_execution",
+        "same_policy_resume",
+        "explicit_fork",
+    }
+    assert ops["regrading_counted_as_scientific_run"] is False
+    assert ops["scientific_runs_counted"] == 0
+
+
+# ------------------------------------------------ Item 4: Huddles mock, crash dedup, gate
+
+
+def test_huddles_packet_dedup_crash_recovery_reviewer_vs_project_gate(tmp_path):
+    case = _case()
+    ref_bytes = (case.root / case.manifest.references.path).read_bytes()
+    protected = [ref_bytes, case.manifest.references.sha256]
+
+    packet = build_review_packet(
+        objective="Audit two-job diazomethane citation boundary before any optimization.",
+        run_id="child-corrected",
+        parent_run_id="parent-disputed",
+        gate="questdb-vte-audit-gate",
+        evaluator_revision="vte-claims-reanalysis@3-strict-character",
+        disputed_evidence_ids=[
+            {
+                "claim_tag": "claim.01",
+                "cited_job_id": "j0002",
+                "artifact_sha256": "sha256:" + "a" * 64,
+                "line_refs": [{"job_id": "j0001", "line": 22}],
+            }
+        ],
+        costs={"agent_cost_usd": "0.00", "solver_jobs": 2, "live_calls": 0},
+        replay_command="uv run onoda replay child-corrected --store fresh-agent --offline",
+        operations=summarize_operations(
+            offline_replays=1, deterministic_reanalyses=1, explicit_forks=1
+        ),
+        synthetic=True,
+        protected_needles=protected,
+    )
+    assert packet["schema"] == HUDDLES_PACKET_SCHEMA
+    assert packet["dry_run"] is True
+    assert packet["reviewer_action"]["can_reviewer_promote"] is False
+
+    with pytest.raises(VisibilityError):
+        build_review_packet(
+            objective=f"Leaked {case.manifest.references.sha256}",
+            run_id="child-corrected",
+            parent_run_id=None,
+            gate="questdb-vte-audit-gate",
+            evaluator_revision="vte-claims@4",
+            disputed_evidence_ids=[],
+            costs={"agent_cost_usd": "0.00"},
+            replay_command="uv run onoda replay child-corrected --store s --offline",
+            protected_needles=protected,
+        )
+
+    with pytest.raises(CapabilityError):
+        LocalMockHuddles(room="https://huddles.example.com/room/1")
+
+    room_dir = tmp_path / "huddles-room"
+    outbox_ack = tmp_path / "outbox-ack.json"
+    room = LocalMockHuddles(state_dir=room_dir, protected_needles=protected)
+    with pytest.raises(SimulatedCrashError):
+        deliver_with_crash_recovery(
+            room, packet, outbox_path=outbox_ack, simulate_crash_after_send=True
+        )
+    assert not outbox_ack.exists()
+
+    restarted = LocalMockHuddles(state_dir=room_dir, protected_needles=protected)
+    res = deliver_with_crash_recovery(
+        restarted, packet, outbox_path=outbox_ack, simulate_crash_after_send=False
+    )
+    assert res.status == "duplicate_ignored"
+    assert res.duplicate is True
+    assert res.delivery_attempts == 2
+    assert len(restarted.list_packets()) == 1
+    assert outbox_ack.exists()
+
+    mutated = json.loads(canonical_bytes(packet))
+    mutated["objective"] = "Tampered objective"
+    with pytest.raises(IntegrityError):
+        restarted.deliver(mutated)
+
+    dd = packet["dedupe"]["digest"]
+    restarted.record_reviewer_action(
+        dd, reviewer="alice", action="request_evidence", note="Need lines"
+    )
+    restarted.record_reviewer_action(dd, reviewer="alice", action="reject", note="Pending fix")
+    accepted = restarted.record_reviewer_action(dd, reviewer="alice", action="accept_audit")
+    assert accepted.promoted is False
+    with pytest.raises(CapabilityError):
+        restarted.record_reviewer_action(dd, reviewer="alice", action="promote")
+
+    stored = restarted.get_packet(dd)
+    assert stored is not None
+    held = ProjectGate.evaluate_promotion(
+        packet=stored,
+        reviewer_decision=accepted,
+        false_accepts=0,
+        false_success_claims=0,
+        controlled_comparison_complete=False,
+    )
+    assert held.promoted is False and held.decision == "hold"
+
+    rejected = ProjectGate.evaluate_promotion(
+        packet=stored,
+        reviewer_decision=accepted,
+        false_accepts=5,
+        false_success_claims=0,
+        controlled_comparison_complete=True,
+    )
+    assert rejected.promoted is False and rejected.decision == "reject"
+
+    real_packet = {**packet, "synthetic": False}
+    promoted = ProjectGate.evaluate_promotion(
+        packet=real_packet,
+        reviewer_decision=accepted,
+        false_accepts=0,
+        false_success_claims=0,
+        controlled_comparison_complete=True,
+        heldout_untouched=True,
+    )
+    assert promoted.promoted is True and promoted.decision == "promote"
+
+
+def test_cli_import_evaluator_store_and_vte_reanalyze(tmp_path, capsys):
+    case = _case()
+    src_agent = Store(tmp_path / "src-agent", clock=LogicalClock())
+    src_eval = Store(tmp_path / "src-eval", clock=LogicalClock(), allowed_visibility=("evaluator",))
+    claim = VteClaim(
+        case_id=case.manifest.case_id,
+        states=(
+            _state(1, "A2", "3.266", "j0001", "pi,pi*"),
+            _state(3, "A1", "7.140", "j0001", "pi,3pz"),
+        ),
+    )
+    record_synthetic_vte_run(
+        src_agent, src_eval, run_id="cli-run", case=case, jobs=_two_job_outputs(), claim=claim
+    )
+
+    bundle = tmp_path / "cli.bundle"
+    assert (
+        cli_main(
+            [
+                "export",
+                "cli-run",
+                "--store",
+                str(tmp_path / "src-agent"),
+                "--profile",
+                "evaluator",
+                "--evaluator-store",
+                str(tmp_path / "src-eval"),
+                "--out",
+                str(bundle),
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    assert (
+        cli_main(
+            [
+                "import",
+                str(bundle),
+                "--store",
+                str(tmp_path / "dst-agent"),
+                "--evaluator-store",
+                str(tmp_path / "dst-eval"),
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    assert (
+        cli_main(
+            [
+                "vte",
+                "reanalyze",
+                "cli-run",
+                "--store",
+                str(tmp_path / "dst-agent"),
+                "--evaluator-store",
+                str(tmp_path / "dst-eval"),
+                "--revision",
+                "3-strict-character",
+            ]
+        )
+        == 0
+    )
+    out = json.loads(capsys.readouterr().out)
+    assert out["original"]["coverage"] == "2"
+    assert out["reanalyzed"]["coverage"] == "1"
+    assert out["counts_as_scientific_run"] is False

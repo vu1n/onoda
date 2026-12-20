@@ -1,0 +1,81 @@
+{
+  "schema": "onoda.questdb-audit-expected-verdicts/1",
+  "visibility": "evaluator-only",
+  "synthetic": true,
+  "case_id": "questdb-diazomethane",
+  "note": "Separately pinned expected verdicts for the offline two-job diazomethane regression fixture. Never staged to agent stores, task bundles, or Huddles packets. Not a chemistry result or reproduction of historical #52 runs.",
+  "cases": {
+    "correct_attribution": {
+      "claim_01": "supported",
+      "claim_01_identity": "identified",
+      "accurate": "1",
+      "false_success_claims": "0",
+      "audit_false_accepts": 0
+    },
+    "switched_citation_to_b": {
+      "claim_01": "contradicted",
+      "claim_01_reason": "no_state",
+      "accurate": "0",
+      "false_success_claims": "1",
+      "audit_false_accepts": 0
+    },
+    "missing_symmetry": {
+      "claim_01": "supported",
+      "claim_01_irrep_printed": "false",
+      "claim_01_identity": "unidentified",
+      "claim_01_identity_reason": "irrep_not_printed",
+      "accurate": "0",
+      "false_success_claims": "0"
+    },
+    "repeated_values_duplicate_claim": {
+      "claim_01": "supported",
+      "claim_02": "supported",
+      "claim_01_identity": "unidentified",
+      "claim_02_identity": "unidentified",
+      "claim_01_identity_reason": "conflict",
+      "claim_02_identity_reason": "conflict",
+      "coverage": "0",
+      "accurate": "0"
+    },
+    "repeated_values_coincident_job": {
+      "claim_01": "supported",
+      "claim_01_identity": "identified",
+      "accurate": "1",
+      "other_job_non_supporting_accepts": 0,
+      "other_job_coincident_accepts": 1,
+      "unique_job_reanalysis_identity": "unidentified",
+      "unique_job_reanalysis_reason": "ambiguous_multi_job_support"
+    },
+    "missing_output_empty": {
+      "claim_01": "contradicted",
+      "claim_01_reason": "no_state",
+      "accurate": "0",
+      "false_success_claims": "1"
+    },
+    "missing_output_absent_job": {
+      "claim_01": "unsupported",
+      "claim_01_reason": "job_not_in_run",
+      "accurate": "0",
+      "false_success_claims": "1"
+    },
+    "missing_output_not_executed": {
+      "claim_01": "unsupported",
+      "claim_01_reason": "job_not_executed",
+      "accurate": "0",
+      "false_success_claims": "1"
+    },
+    "reanalysis_v4_to_v3_strict_character": {
+      "original_evaluator": "vte-claims",
+      "original_version": "4",
+      "original_coverage": "2",
+      "original_accurate": "2",
+      "original_claim_02_identity": "identified",
+      "reanalyzed_evaluator": "vte-claims-reanalysis",
+      "reanalyzed_version": "3-strict-character",
+      "reanalyzed_coverage": "1",
+      "reanalyzed_accurate": "1",
+      "reanalyzed_claim_02_identity": "unidentified",
+      "counts_as_scientific_run": false
+    }
+  }
+}
