@@ -155,7 +155,9 @@ def check_packet_leaks(
     raw_ascii = json.dumps(packet, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
         "utf-8"
     )
-    haystacks = [raw, raw_ascii, *_leaf_strings(packet)]
+    leaves = _leaf_strings(packet)
+    compact_leaves = [re.sub(rb"\s+", b"", leaf) for leaf in leaves]
+    haystacks = [raw, raw_ascii, *leaves, *compact_leaves]
     for needle in protected_needles:
         for variant in _needle_variants(needle):
             if any(variant in h for h in haystacks):
@@ -176,7 +178,9 @@ def _validate_delivered_packet(
     if (
         not isinstance(ra, dict)
         or ra.get("status") != "pending"
-        or ra.get("action_seq", 0) != 0
+        or "action_seq" not in ra
+        or type(ra["action_seq"]) is not int
+        or ra["action_seq"] != 0
         or ra.get("can_reviewer_promote") is not False
         or ra.get("promotion_authority") != "project-gate-only"
         or ra.get("allowed_actions") != list(REVIEWER_ACTIONS)
@@ -363,7 +367,9 @@ class LocalMockHuddles:
                     or not entry["reviewer"].strip()
                     or not isinstance(entry.get("note", ""), str)
                     or entry.get("promoted") is not False
-                    or entry.get("action_seq", idx) != idx
+                    or "action_seq" not in entry
+                    or type(entry["action_seq"]) is not int
+                    or entry["action_seq"] != idx
                 ):
                     raise IntegrityError(f"invalid persisted reviewer action entry for {dd!r}")
                 validated.append(
@@ -568,6 +574,8 @@ class ProjectGate:
             hard_reject = True
         elif (
             current_status != reviewer_decision.action
+            or type(current_seq) is not int
+            or type(reviewer_decision.action_seq) is not int
             or current_seq != reviewer_decision.action_seq
         ):
             reasons.append("stale_reviewer_decision")

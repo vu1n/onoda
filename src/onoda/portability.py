@@ -1117,24 +1117,32 @@ def import_bundle(
         if kind == "evaluation" and "evaluator" not in target.allowed_visibility:
             raise VisibilityError("evaluation records need an evaluator-authorized store")
     if evaluator_store is not None:
+
+        def _is_eval_ref(ref: str) -> bool:
+            if is_digest(ref):
+                desc = records.get(("artifact", ref))
+                return isinstance(desc, ArtifactDescriptor) and desc.visibility != "agent"
+            rk, rid = _ref_key(ref)
+            rec = records.get((rk, rid))
+            return rk == "evaluation" or (
+                isinstance(rec, ArtifactDescriptor) and rec.visibility != "agent"
+            )
+
         for run_id, events in journals.items():
             for e in events:
-                for ref in e.payload_refs.values():
-                    if is_digest(ref):
-                        desc = records.get(("artifact", ref))
-                        if isinstance(desc, ArtifactDescriptor) and desc.visibility != "agent":
-                            raise VisibilityError(
-                                f"journal {run_id} event {e.seq} references non-agent {ref}"
-                            )
-                    else:
-                        rk, rid = _ref_key(ref)
-                        rec = records.get((rk, rid))
-                        if rk == "evaluation" or (
-                            isinstance(rec, ArtifactDescriptor) and rec.visibility != "agent"
-                        ):
-                            raise VisibilityError(
-                                f"journal {run_id} event {e.seq} references evaluator-only {ref}"
-                            )
+                for ref, _ in extract_refs("event", e.to_json()):
+                    if _is_eval_ref(ref):
+                        raise VisibilityError(
+                            f"journal {run_id} event {e.seq} references evaluator-only {ref}"
+                        )
+        for (kind, record_id), rec in sorted(records.items()):
+            if _target(kind, rec) is not store:
+                continue
+            for ref, _ in extract_refs(kind, rec.to_json()):
+                if _is_eval_ref(ref):
+                    raise VisibilityError(
+                        f"agent record {kind}/{record_id} references evaluator-only {ref}"
+                    )
     for run_id in journals:
         existing = store._journal_path(run_id)
         if existing.exists():

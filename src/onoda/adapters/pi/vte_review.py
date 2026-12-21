@@ -666,6 +666,8 @@ def record_synthetic_vte_run(
     decision so `fork_vte_run` can branch before the disputed claim and invalidate it.
     """
     check_safe_id(run_id, "run id")
+    if store.has_record("run", run_id) or store.events(run_id):
+        raise OnodaError(f"run {run_id} already exists")
     if "agent" in evaluator_store.allowed_visibility:
         raise CapabilityError("evaluator_store must not accept agent-visible artifacts")
 
@@ -880,18 +882,41 @@ def fork_vte_run(
     if cp.capabilities.get("fork") not in (None, "supported"):
         raise ForkError(f"checkpoint {checkpoint_digest} does not support forking")
 
+    # Validate checkpoint ancestry_cut against parent's own ForkDeclaration before trusting it.
+    if parent_run_id in cp.ancestry_cut:
+        raise ForkError(f"checkpoint {checkpoint_digest} ancestry_cut cannot name {parent_run_id}")
+    if parent.fork is None:
+        if cp.ancestry_cut:
+            raise ForkError(
+                f"unforked parent {parent_run_id} checkpoint has unexpected ancestry_cut"
+            )
+    else:
+        parent_decl = store.get_record("fork", parent.fork)
+        if (
+            not isinstance(parent_decl, ForkDeclaration)
+            or cp.ancestry_cut != parent_decl.visibility_cut
+        ):
+            raise ForkError(
+                f"checkpoint {checkpoint_digest} ancestry_cut disagrees with parent ForkDeclaration"
+            )
+
     # Collect pre-cut committed invocation ids so carried frontier entries are journal-verified.
     parent_events = store.events(parent_run_id)
     pre_cut_invocations: set[str] = {
         ev.payload["invocation_id"]
         for ev in parent_events
-        if ev.seq <= cp_seq and ev.type == "invocation.committed"
+        if ev.seq <= cp_seq
+        and ev.type == "invocation.committed"
+        and ev.payload_refs.get("receipt") == record_ref("invocation", ev.payload["invocation_id"])
     }
     for anc_id, anc_seq in cp.ancestry_cut.items():
         pre_cut_invocations |= {
             ev.payload["invocation_id"]
             for ev in store.events(anc_id)
-            if ev.seq <= anc_seq and ev.type == "invocation.committed"
+            if ev.seq <= anc_seq
+            and ev.type == "invocation.committed"
+            and ev.payload_refs.get("receipt")
+            == record_ref("invocation", ev.payload["invocation_id"])
         }
 
     invalidated_invocations: list[str] = []
@@ -912,22 +937,7 @@ def fork_vte_run(
             )
     invalidated_artifacts = sorted(set(invalidated_artifacts))
 
-    # Put parent_run_id last so cp.ancestry_cut can never overwrite the parent visibility cut.
-    cut = {**cp.ancestry_cut, parent_run_id: cp_seq}
-    # Post-cut parent invocations are excluded by visibility_cut; keep ForkDeclaration.invalidated
-    # scoped to pre-cut frontier receipts so exported child bundles remain self-contained.
-    decl = ForkDeclaration.new(
-        new_run_id=new_run_id,
-        parent=ParentRef(run_id=parent_run_id, checkpoint=checkpoint_digest),
-        intervention=intervention,
-        invalidated=[],
-        visibility_cut=cut,
-        budget_treatment="inherit-remaining",
-        context_translation="checkpoint-cut",
-        reason=reason,
-    )
-    decl_digest = store.put_record(decl)
-
+    # Validate all frontier receipts BEFORE committing any record to avoid orphaned forks.
     carried_parents: list[tuple[str, InvocationReceipt, bool]] = []
     any_stand_in_job = False
     for inv_id in cp.frontier:
@@ -947,6 +957,22 @@ def fork_vte_run(
             any_stand_in_job = True
         carried_parents.append((inv_id, parent_rec, exec_here or cache_hit))
 
+    # Put parent_run_id last so cp.ancestry_cut can never overwrite the parent visibility cut.
+    cut = {**cp.ancestry_cut, parent_run_id: cp_seq}
+    # Post-cut parent invocations are excluded by visibility_cut; keep ForkDeclaration.invalidated
+    # scoped to pre-cut frontier receipts so exported child bundles remain self-contained.
+    decl = ForkDeclaration.new(
+        new_run_id=new_run_id,
+        parent=ParentRef(run_id=parent_run_id, checkpoint=checkpoint_digest),
+        intervention=intervention,
+        invalidated=[],
+        visibility_cut=cut,
+        budget_treatment="inherit-remaining",
+        context_translation="checkpoint-cut",
+        reason=reason,
+    )
+    decl_digest = store.put_record(decl)
+
     synthetic = (
         "synthetic" in parent.labels
         or bool(parent.config.get("orca", {}).get("stand_in"))
@@ -955,7 +981,9 @@ def fork_vte_run(
     child_policy = intervention.get("to_policy", "forked-decision")
     # Strip whole-run post-cut Pi artifact refs and isolate mode/variant from live scientific arms.
     stripped_config = {
-        k: v for k, v in parent.config.items() if k not in ("spool", "broker_journal", "script")
+        k: v
+        for k, v in parent.config.items()
+        if k not in ("spool", "broker_journal", "script", "fork")
     }
     base_variant = str(parent.config.get("variant", "S1"))
     audit_variant = (

@@ -597,7 +597,7 @@ def test_fork_before_disputed_decision_invalidates_downstream_and_round_trips(tm
     assert imp_view.can_see(sha256_digest(jobs["j0001"][1]))
     assert not imp_view.can_see(parent["claim_digest"])
 
-    # Chained fork from the child's post-carry pre_decision_checkpoint carries all jobs cleanly.
+    # Chained fork from child's post-carry checkpoint works across 2 generations & round-trips.
     grandchild = fork_vte_run(
         store,
         ev_store,
@@ -615,6 +615,29 @@ def test_fork_before_disputed_decision_invalidates_downstream_and_round_trips(tm
     )
     assert grandchild["evaluation"].assignments["claim.01"] == "supported"
     assert grandchild["evaluation"].metrics["accurate"] == "1"
+    assert replay_run(store, "grandchild-corrected")["external_calls"] == 0
+    gc_view = RunView(store, "grandchild-corrected")
+    assert gc_view.can_see(sha256_digest(jobs["j0001"][1]))
+    assert not gc_view.can_see(parent["claim_digest"])
+    gc_bundle = tmp_path / "gc.bundle"
+    export_bundle(
+        store, ["grandchild-corrected"], gc_bundle, profile="evaluator", evaluator_store=ev_store
+    )
+    gc_agent = Store(tmp_path / "gc-agent", clock=LogicalClock())
+    gc_eval = Store(tmp_path / "gc-eval", clock=LogicalClock(), allowed_visibility=("evaluator",))
+    gc_imp = import_bundle(gc_bundle, gc_agent, evaluator_store=gc_eval)
+    assert gc_imp.exact_replay is True
+    assert set(gc_imp.ancestors) == {"parent-disputed", "child-corrected"}
+    assert replay_run(gc_agent, "grandchild-corrected")["external_calls"] == 0
+    assert RunView(gc_agent, "grandchild-corrected").can_see(sha256_digest(jobs["j0001"][1]))
+    assert not gc_agent.has_object(parent["claim_digest"])
+
+    # Duplicate run_id in record_synthetic_vte_run fails closed without corrupting journal.
+    with pytest.raises(OnodaError, match="already exists"):
+        record_synthetic_vte_run(
+            store, ev_store, run_id="parent-disputed", case=case, jobs=jobs, claim=disputed
+        )
+    assert store._journal_path("parent-disputed").read_bytes() == parent_journal_before
 
     # Operation taxonomy explicitly distinguishes all 5 operations (kills M06).
     ops = summarize_operations(
@@ -702,6 +725,187 @@ def test_fork_refuses_fault_plan_and_never_forges_unexecuted_cache_hit(tmp_path)
     assert child["evaluation"].assignments["claim.01"] == "unsupported"
     assert child["evaluation"].metrics["claim.01.reason"] == "job_not_executed"
 
+    # Frontier failure must not leave an orphaned ForkDeclaration record in store.
+    forks_before = set(store.list_record_ids("fork"))
+    inv_data["metadata"]["executed_here"] = True
+    inv_data["metadata"]["cache_hit"] = True
+    rec_path.write_bytes(canonical_bytes(inv_data))
+    with pytest.raises(IntegrityError, match="never an execution"):
+        fork_vte_run(
+            store,
+            ev_store,
+            "fault-parent",
+            parent["pre_decision_checkpoint"],
+            new_run_id="orphan-check-child",
+            case=case,
+            new_claim=claim,
+            intervention={"kind": "decision-policy-change", "to_policy": "other"},
+            reason="should fail before writing fork record",
+        )
+    assert set(store.list_record_ids("fork")) == forks_before
+
+    # Pi-shaped parent run (mode=pi-live, spool/broker_journal, job.<id>, orca-local, non-job)
+    # forks cleanly, strips Pi post-cut refs, and round-trips through export/import/replay.
+    pi_store = Store(tmp_path / "pi-agent", clock=LogicalClock())
+    pi_eval = Store(tmp_path / "pi-eval", clock=LogicalClock(), allowed_visibility=("evaluator",))
+    spool_desc = pi_store.put_bytes(
+        b"post-cut-spool-line\n", media_type="text/plain", labels=["pi-spool"]
+    )
+    journal_desc = pi_store.put_bytes(
+        b"post-cut-broker-journal\n", media_type="text/plain", labels=["broker-journal"]
+    )
+    struct_d = pi_store.put_bytes(case.structure_bytes, media_type="chemical/x-xyz")
+    from onoda.records import Checkpoint, InvocationReceipt, StepSpec, TaskManifest, Usage
+
+    pi_task = TaskManifest.new(
+        task_id="pi-vte-diaz",
+        inputs={"structure": struct_d.digest},
+        permitted_context=["structure"],
+        split="development",
+        group_ids=["diazomethane"],
+        target={"case_id": case.manifest.case_id},
+        synthetic=False,
+    )
+    pi_store.put_record(pi_task)
+    pi_run = Run.new(
+        run_id="pi-live-parent",
+        experiment_id="exp",
+        task=pi_task.task_id,
+        config={
+            "task_kind": "vte",
+            "case_id": case.manifest.case_id,
+            "variant": "S1",
+            "mode": "pi-live",
+            "spool": spool_desc.digest,
+            "broker_journal": journal_desc.digest,
+            "orca": {"binary_sha256": "sha256:" + "1" * 64, "stand_in": False},
+        },
+        quota_id="q",
+        created_at=pi_store.clock.now(),
+        labels=["pi-live", "S1"],
+    )
+    pi_store.put_record(pi_run)
+    pi_store.append_event(
+        "pi-live-parent",
+        actor="pi",
+        type="run.created",
+        payload={},
+        payload_refs={"run": "run/pi-live-parent", "task": "task/pi-vte-diaz"},
+    )
+    j1_in = pi_store.put_bytes(jobs["j0001"][0], media_type="text/plain")
+    j1_out = pi_store.put_bytes(jobs["j0001"][1], media_type="text/plain")
+    j_spec = pi_store.put_record(
+        StepSpec.new(
+            operation="orca.execute",
+            inputs={"input": j1_in.digest},
+            code_ref="orca",
+            determinism="external",
+        )
+    )
+    pi_store.put_record(
+        InvocationReceipt.new(
+            invocation_id="pi-live-parent.i001",
+            run_id="pi-live-parent",
+            spec_digest=j_spec,
+            invocation_kind="execution",
+            inputs={"input": j1_in.digest},
+            outputs={"log": j1_out.digest},
+            status="succeeded",
+            metadata={
+                "job_id": "j0001",
+                "executed_here": True,
+                "cache_hit": False,
+                "stand_in": False,
+            },
+            usage=Usage(),
+            started_at=pi_store.clock.now(),
+            finished_at=pi_store.clock.now(),
+            labels=["orca-local"],
+        )
+    )
+    pi_store.append_event(
+        "pi-live-parent",
+        actor="pi",
+        type="invocation.committed",
+        payload={"invocation_id": "pi-live-parent.i001", "job_id": "j0001"},
+        payload_refs={"receipt": "invocation/pi-live-parent.i001", "log": j1_out.digest},
+    )
+    # Non-job decision receipt in frontier is skipped without error.
+    d_spec = pi_store.put_record(
+        StepSpec.new(operation="agent", inputs={}, code_ref="pi", determinism="nondeterministic")
+    )
+    pi_store.put_record(
+        InvocationReceipt.new(
+            invocation_id="pi-live-parent.i002",
+            run_id="pi-live-parent",
+            spec_digest=d_spec,
+            invocation_kind="decision",
+            inputs={},
+            outputs={},
+            status="succeeded",
+            metadata={"role": "agent", "request_index": 0},
+            usage=Usage(),
+            started_at=pi_store.clock.now(),
+            finished_at=pi_store.clock.now(),
+        )
+    )
+    pi_store.append_event(
+        "pi-live-parent",
+        actor="pi",
+        type="invocation.committed",
+        payload={"invocation_id": "pi-live-parent.i002"},
+        payload_refs={"receipt": "invocation/pi-live-parent.i002"},
+    )
+    pi_cp = Checkpoint.new(
+        run_id="pi-live-parent",
+        event_seq=3,
+        boundary="job-collected",
+        phase="decide",
+        quiescent=True,
+        visible={"structure": struct_d.digest, "job.j0001": j1_out.digest},
+        frontier=["pi-live-parent.i001", "pi-live-parent.i002"],
+        ancestry_cut={},
+        capabilities={"fork": "supported", "reanalyze": "supported"},
+    )
+    pi_cp_d = pi_store.put_record(pi_cp)
+    pi_store.append_event(
+        "pi-live-parent",
+        actor="pi",
+        type="checkpoint",
+        payload={"boundary": "job-collected"},
+        payload_refs={"checkpoint": f"checkpoint/{pi_cp_d}"},
+    )
+    pi_fork = fork_vte_run(
+        pi_store,
+        pi_eval,
+        "pi-live-parent",
+        pi_cp_d,
+        new_run_id="pi-live-audit-fork",
+        case=case,
+        new_claim=claim,
+        intervention={"kind": "decision-policy-change", "to_policy": "audit-fix"},
+        reason="Fork real Pi-shaped VTE run offline",
+    )
+    forked_run = pi_store.run_record("pi-live-audit-fork")
+    assert forked_run.config["mode"] == "vte-audit-fork"
+    assert forked_run.config["variant"] == "S1-audit-fork"
+    assert "spool" not in forked_run.config and "broker_journal" not in forked_run.config
+    carried_rec = pi_store.receipt("pi-live-audit-fork.j001")
+    assert "orca-local" not in carried_rec.labels
+    assert pi_fork["evaluation"].metrics["synthetic"] == "false"
+    assert pi_fork["evaluation"].assignments["claim.01"] == "supported"
+    pi_bundle = tmp_path / "pi-fork.bundle"
+    export_bundle(
+        pi_store, ["pi-live-audit-fork"], pi_bundle, profile="evaluator", evaluator_store=pi_eval
+    )
+    pi_imp = Store(tmp_path / "pi-imp", clock=LogicalClock())
+    pi_imp_eval = Store(
+        tmp_path / "pi-imp-eval", clock=LogicalClock(), allowed_visibility=("evaluator",)
+    )
+    assert import_bundle(pi_bundle, pi_imp, evaluator_store=pi_imp_eval).exact_replay is True
+    assert replay_run(pi_imp, "pi-live-audit-fork")["external_calls"] == 0
+    assert RunView(pi_imp, "pi-live-audit-fork").can_see(j1_out.digest)
+
 
 # ------------------------------------------------ Item 4: Huddles mock, crash dedup, gate
 
@@ -738,13 +942,16 @@ def test_huddles_packet_dedup_crash_recovery_reviewer_vs_project_gate(tmp_path):
     assert packet["dry_run"] is True
     assert packet["reviewer_action"]["can_reviewer_promote"] is False
 
-    # Protected leak checks catch sha256, bare uppercase hex, ASCII-escaped JSON, and parsed dict.
+    # Protected leak checks catch sha256, bare uppercase hex, ASCII-escaped JSON, spaced energy_ev,
+    # and parsed dict.
     ref_hex_upper = case.manifest.references.sha256.split(":", 1)[1].upper()
+    first_energy = ref_dict["rows"][0]["energy_ev"]
     for leaked_objective, leaked_summary in [
         (f"Leaked {case.manifest.references.sha256}", {}),
         (f"Leaked {ref_hex_upper}", {}),
         (f"Leaked {ref_bytes.decode()}", {}),
         (f"Leaked {json.dumps(ref_dict, ensure_ascii=True)}", {}),
+        (f'Leaked {{"energy_ev": "{first_energy}"}}', {}),
         ("Leaked parsed dict", {"raw_refs": ref_dict}),
     ]:
         with pytest.raises(VisibilityError):
@@ -766,11 +973,15 @@ def test_huddles_packet_dedup_crash_recovery_reviewer_vs_project_gate(tmp_path):
     with pytest.raises(CapabilityError):
         LocalMockHuddles(room="HTTPS://huddles.example.com/room/1")
 
-    # Deliver refuses pre-forged non-pending reviewer_action status.
+    # Deliver refuses pre-forged non-pending status or boolean action_seq (False == 0).
     forged_pkt = json.loads(canonical_bytes(packet))
     forged_pkt["reviewer_action"]["status"] = "accept_audit"
     with pytest.raises(IntegrityError, match="canonical pending"):
         LocalMockHuddles().deliver(forged_pkt)
+    bool_seq_pkt = json.loads(canonical_bytes(packet))
+    bool_seq_pkt["reviewer_action"]["action_seq"] = False
+    with pytest.raises(IntegrityError, match="canonical pending"):
+        LocalMockHuddles().deliver(bool_seq_pkt)
 
     room_dir = tmp_path / "huddles-room"
     outbox_ack = tmp_path / "outbox-ack.json"

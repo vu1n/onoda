@@ -398,6 +398,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-dir", type=Path, help="Optional directory to keep outputs")
     args = parser.parse_args(argv)
     if args.out_dir is not None:
+        if args.out_dir.exists() and any(args.out_dir.iterdir()):
+            raise SystemExit(f"error: --out-dir {args.out_dir} must be empty or absent")
         args.out_dir.mkdir(parents=True, exist_ok=True)
         result = run_dry_run(args.out_dir)
     else:
