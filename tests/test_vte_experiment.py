@@ -316,6 +316,51 @@ def test_cli_fails_closed_and_plan_contract():
         assert "--parallel" in result.stderr
 
 
+def test_module_entry_points_and_live_cell_commands(tmp_path, monkeypatch, capsys):
+    for module in ("onoda", "onoda.cli"):
+        result = subprocess.run(
+            [sys.executable, "-m", module, "--help"], cwd=ROOT, capture_output=True, text=True
+        )
+        assert result.returncode == 0, result.stderr
+
+    run_cell = runpy.run_path(str(CLI))["_run_cell"]
+    commands = []
+    responses = (
+        {"status": "complete", "complete": True},
+        {"false_success_claims": 0},
+        {"false_accepts": 0},
+    )
+
+    def fake_run(command, **_kwargs):
+        commands.append(command)
+        return SimpleNamespace(
+            returncode=0, stdout=json.dumps(responses[len(commands) - 1]), stderr=""
+        )
+
+    monkeypatch.setitem(run_cell.__globals__, "subprocess", SimpleNamespace(run=fake_run))
+    monkeypatch.setitem(run_cell.__globals__, "Store", lambda _path: object())
+    monkeypatch.setitem(
+        run_cell.__globals__,
+        "_telemetry",
+        lambda *_args: RunTelemetry(cost_usd="0.1", cost_basis="estimated"),
+    )
+    cell = build_paired_schedule(MemoryGapSpec())[0]
+    args = SimpleNamespace(
+        provider="scripted",
+        model="test",
+        credential_env="TEST_KEY",
+        max_requests=1,
+    )
+    meta, false_success, false_accepts = run_cell(
+        cell, tmp_path, tmp_path.name, args, MemoryGapSpec(), "orca", "mpi", "1"
+    )
+    assert len(commands) == 3
+    assert all(command[1:3] == ["-m", "onoda.cli"] for command in commands)
+    assert (false_success, false_accepts) == (0, 0)
+    assert meta.cost_usd == "0.1"
+    assert f"[progress] {cell.run_id} status=complete" in capsys.readouterr().err
+
+
 def test_cli_analyze_writes_protected_handoff(tmp_path):
     out = tmp_path / "experiment"
     _sample_runs(out / "runs")

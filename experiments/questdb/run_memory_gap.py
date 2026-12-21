@@ -151,7 +151,7 @@ def _run_cell(cell, out, work_prefix, args, spec, orca, mpi, per_run_cap):
     cmd = [
         sys.executable,
         "-m",
-        "onoda",
+        "onoda.cli",
         "pi",
         "run-vte",
         cell.case_id,
@@ -206,7 +206,7 @@ def _run_cell(cell, out, work_prefix, args, spec, orca, mpi, per_run_cap):
         [
             sys.executable,
             "-m",
-            "onoda",
+            "onoda.cli",
             "pi",
             "evaluate-vte",
             cell.run_id,
@@ -227,7 +227,7 @@ def _run_cell(cell, out, work_prefix, args, spec, orca, mpi, per_run_cap):
         [
             sys.executable,
             "-m",
-            "onoda",
+            "onoda.cli",
             "vte",
             "audit",
             cell.run_id,
@@ -253,11 +253,16 @@ def _run_cell(cell, out, work_prefix, args, spec, orca, mpi, per_run_cap):
         timed_out=run_summary.get("status") == "timeout" or run_summary.get("complete") is False,
     )
     (directory / "telemetry.json").write_text(_json(meta.__dict__))
-    return (
-        meta,
-        int(json.loads(evaluate.stdout)["false_success_claims"]),
-        int(json.loads(audit.stdout)["false_accepts"]),
+    false_success_claims = int(json.loads(evaluate.stdout)["false_success_claims"])
+    false_accepts = int(json.loads(audit.stdout)["false_accepts"])
+    print(
+        f"[progress] {cell.run_id} status={run_summary.get('status')} "
+        f"wall={meta.run_wall_seconds}s cost=${meta.cost_usd} "
+        f"false_success={false_success_claims} false_accepts={false_accepts}",
+        file=sys.stderr,
+        flush=True,
     )
+    return meta, false_success_claims, false_accepts
 
 
 def _execute(args: argparse.Namespace, spec: MemoryGapSpec) -> None:
