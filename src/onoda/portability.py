@@ -102,7 +102,6 @@ _SKIP_KEYS = frozenset(
         "started_at",
         "finished_at",
         "created_at",
-        "binary_sha256",  # external solver binary fingerprint, not a stored object
     }
 )
 _INVOCATION_KEYS = frozenset({"frontier", "parents", "derived_from"})
@@ -149,14 +148,19 @@ def extract_refs(kind: str, data: dict[str, Any]) -> list[tuple[str, str]]:
         return []
     out: list[tuple[str, str]] = []
 
-    def walk(value: Any, key: str, role: str) -> None:
+    def walk(value: Any, key: str, role: str, path: tuple[str, ...]) -> None:
         if isinstance(value, dict):
             for k, v in value.items():
-                if k not in _SKIP_KEYS:
-                    walk(v, k, role)
+                if k in _SKIP_KEYS:
+                    continue
+                child_path = (*path, k)
+                # External solver binary fingerprint on Run.config.orca is not a stored object.
+                if kind == "run" and child_path == ("config", "orca", "binary_sha256"):
+                    continue
+                walk(v, k, role, child_path)
         elif isinstance(value, list):
             for v in value:
-                walk(v, key, role)
+                walk(v, key, role, path)
         elif isinstance(value, str):
             ref = _as_ref(kind, key, value)
             if ref is not None:
@@ -164,7 +168,7 @@ def extract_refs(kind: str, data: dict[str, Any]) -> list[tuple[str, str]]:
 
     for key, value in data.items():
         if key not in _SKIP_KEYS:
-            walk(value, key, _role(kind, key))
+            walk(value, key, _role(kind, key), (key,))
     return out
 
 
@@ -1121,16 +1125,25 @@ def import_bundle(
         def _is_eval_ref(ref: str) -> bool:
             if is_digest(ref):
                 desc = records.get(("artifact", ref))
-                return isinstance(desc, ArtifactDescriptor) and desc.visibility != "agent"
+                if isinstance(desc, ArtifactDescriptor):
+                    return desc.visibility != "agent"
+                return evaluator_store.has_object(ref) or evaluator_store.has_record(
+                    "artifact", ref
+                )
             rk, rid = _ref_key(ref)
+            if rk == "evaluation":
+                return True
             rec = records.get((rk, rid))
-            return rk == "evaluation" or (
-                isinstance(rec, ArtifactDescriptor) and rec.visibility != "agent"
-            )
+            if isinstance(rec, ArtifactDescriptor):
+                return rec.visibility != "agent"
+            return rk == "artifact" and evaluator_store.has_record("artifact", rid)
 
         for run_id, events in journals.items():
             for e in events:
-                for ref, _ in extract_refs("event", e.to_json()):
+                event_refs = {ref for ref, _ in extract_refs("event", e.to_json())} | set(
+                    e.payload_refs.values()
+                )
+                for ref in sorted(event_refs):
                     if _is_eval_ref(ref):
                         raise VisibilityError(
                             f"journal {run_id} event {e.seq} references evaluator-only {ref}"
@@ -1138,7 +1151,14 @@ def import_bundle(
         for (kind, record_id), rec in sorted(records.items()):
             if _target(kind, rec) is not store:
                 continue
-            for ref, _ in extract_refs(kind, rec.to_json()):
+            record_refs = {ref for ref, _ in extract_refs(kind, rec.to_json())}
+            if kind == "run" and isinstance(rec, Run):
+                orca_cfg = rec.config.get("orca")
+                if isinstance(orca_cfg, dict):
+                    bsha = orca_cfg.get("binary_sha256")
+                    if isinstance(bsha, str) and is_digest(bsha):
+                        record_refs.add(bsha)
+            for ref in sorted(record_refs):
                 if _is_eval_ref(ref):
                     raise VisibilityError(
                         f"agent record {kind}/{record_id} references evaluator-only {ref}"
@@ -1157,6 +1177,22 @@ def import_bundle(
             )
             if not (have.startswith(raw) or completes_prefix):
                 raise ImportRejected(f"journal {run_id} would change or extend the local journal")
+
+    # Pre-check descriptor and record conflicts across all targets before writing anything.
+    for digest in sorted(objects):
+        desc = records[("artifact", digest)]
+        assert isinstance(desc, ArtifactDescriptor)
+        target = _target("artifact", desc)
+        if target.has_record("artifact", digest) and target.descriptor(digest) != desc:
+            raise IntegrityError(f"descriptor for {digest} conflicts with the store")
+    for (kind, record_id), rec in sorted(records.items()):
+        if kind == "artifact" and record_id in objects:
+            continue
+        target = _target(kind, rec)
+        if target.has_record(kind, record_id):
+            existing_bytes = target._record_path(kind, record_id).read_bytes()
+            if existing_bytes != canonical_bytes(rec.to_json()):
+                raise IntegrityError(f"{kind} {record_id} already exists with different content")
 
     for digest in sorted(objects):
         desc = records[("artifact", digest)]

@@ -672,6 +672,8 @@ def record_synthetic_vte_run(
         raise CapabilityError("evaluator_store must not accept agent-visible artifacts")
 
     m = case.manifest
+    if claim.case_id != m.case_id:
+        raise IntegrityError(f"claim is for {claim.case_id!r}, case is {m.case_id!r}")
     struct_desc = store.put_bytes(
         case.structure_bytes,
         media_type="chemical/x-xyz",
@@ -866,6 +868,10 @@ def fork_vte_run(
         raise ForkError(f"run {parent_run_id} carries a fault plan; faulted runs cannot be forked")
     if parent.config.get("case_id") != case.manifest.case_id:
         raise ForkError(f"run {parent_run_id} belongs to case {parent.config.get('case_id')!r}")
+    if new_claim.case_id != case.manifest.case_id:
+        raise IntegrityError(
+            f"new_claim is for {new_claim.case_id!r}, case is {case.manifest.case_id!r}"
+        )
 
     journaled = [
         (seq, d, cp) for seq, d, cp in store.checkpoints(parent_run_id) if d == checkpoint_digest
@@ -900,8 +906,14 @@ def fork_vte_run(
                 f"checkpoint {checkpoint_digest} ancestry_cut disagrees with parent ForkDeclaration"
             )
 
-    # Collect pre-cut committed invocation ids so carried frontier entries are journal-verified.
+    # Collect pre-cut committed invocation ids so carried frontier entries are journal-verified,
+    # and refuse checkpoints at or after an existing pi.claim decision.
     parent_events = store.events(parent_run_id)
+    if any(ev.seq <= cp_seq and ev.type == "pi.claim" for ev in parent_events):
+        raise ForkError(
+            f"checkpoint {checkpoint_digest} already includes a pi.claim decision; "
+            "choose a checkpoint before the disputed decision"
+        )
     pre_cut_invocations: set[str] = {
         ev.payload["invocation_id"]
         for ev in parent_events
@@ -910,9 +922,14 @@ def fork_vte_run(
         and ev.payload_refs.get("receipt") == record_ref("invocation", ev.payload["invocation_id"])
     }
     for anc_id, anc_seq in cp.ancestry_cut.items():
+        anc_events = store.events(anc_id)
+        if any(ev.seq <= anc_seq and ev.type == "pi.claim" for ev in anc_events):
+            raise ForkError(
+                f"ancestor {anc_id} prefix up to seq {anc_seq} already includes a pi.claim decision"
+            )
         pre_cut_invocations |= {
             ev.payload["invocation_id"]
-            for ev in store.events(anc_id)
+            for ev in anc_events
             if ev.seq <= anc_seq
             and ev.type == "invocation.committed"
             and ev.payload_refs.get("receipt")

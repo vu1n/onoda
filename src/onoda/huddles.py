@@ -124,7 +124,9 @@ def _needle_variants(needle: bytes | str) -> list[bytes]:
                     )
                 energy = row.get("energy_ev")
                 if isinstance(energy, str) and energy:
-                    _add_unique(variants, f'"energy_ev":"{energy}"'.encode())
+                    pair = f'"energy_ev":"{energy}"'
+                    _add_unique(variants, pair.encode("utf-8"))
+                    _add_unique(variants, json.dumps(pair, ensure_ascii=True).encode("utf-8")[1:-1])
     return variants
 
 
@@ -549,6 +551,9 @@ class ProjectGate:
     ) -> GateDecision:
         if not isinstance(packet, dict) or packet.get("schema") != HUDDLES_PACKET_SCHEMA:
             raise IntegrityError("invalid Huddles review packet schema")
+        for key in ("run_id", "evaluator_revision", "gate"):
+            if not isinstance(packet.get(key), str) or not packet[key]:
+                raise IntegrityError(f"packet missing valid {key!r}")
         if (
             type(false_accepts) is not int
             or false_accepts < 0
@@ -561,14 +566,22 @@ class ProjectGate:
         )
         if packet.get("dedupe") != expected_dedupe:
             raise IntegrityError("packet dedupe identity is inconsistent with run/evaluator/gate")
+        ra = packet.get("reviewer_action")
+        if not isinstance(ra, dict):
+            raise IntegrityError("packet reviewer_action must be a mapping")
 
         reasons: list[str] = []
         hard_reject = False
-        ra = packet.get("reviewer_action") or {}
         current_status = ra.get("status")
         current_seq = ra.get("action_seq")
         if reviewer_decision is None:
             reasons.append("missing_reviewer_audit_decision")
+        elif not isinstance(reviewer_decision, ReviewerDecision):
+            raise IntegrityError("reviewer_decision must be a ReviewerDecision")
+        elif reviewer_decision.promoted is not False:
+            raise IntegrityError(
+                "reviewer decision cannot carry promoted=True; only the project gate may promote"
+            )
         elif reviewer_decision.dedupe_digest != expected_dedupe["digest"]:
             reasons.append("reviewer_decision_packet_mismatch")
             hard_reject = True

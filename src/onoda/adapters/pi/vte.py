@@ -339,7 +339,7 @@ def _grade_vte_claims_with(
     evaluator: str = VTE_EVALUATOR,
     evaluator_version: str = VTE_EVALUATOR_VERSION,
     pick_identity: IdentityPicker = _default_pick_identity,
-    extra_metrics: Mapping[str, str] = (),
+    extra_metrics: Mapping[str, str] | None = None,
 ) -> Evaluation:
     if "agent" in evaluator_store.allowed_visibility:
         raise CapabilityError("evaluator store must not accept agent-visible artifacts")
@@ -442,7 +442,11 @@ def _grade_vte_claims_with(
     metrics["parser"] = PARSER_ID
     metrics["reference.method"] = references.method
     metrics["synthetic"] = "true" if synthetic else "false"
-    metrics.update(extra_metrics)
+    if extra_metrics:
+        overlap = sorted(set(metrics) & set(extra_metrics))
+        if overlap:
+            raise IntegrityError(f"extra_metrics collides with grader metrics: {overlap}")
+        metrics.update(extra_metrics)
 
     output_refs = {f"job.{j}": sha256_digest(job.output) for j, job in sorted(run_jobs.items())}
     if claim_ref is not None:

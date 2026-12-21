@@ -45,6 +45,7 @@ from onoda.huddles import (
     HUDDLES_PACKET_SCHEMA,
     LocalMockHuddles,
     ProjectGate,
+    ReviewerDecision,
     SimulatedCrashError,
     build_review_packet,
     deliver_with_crash_recovery,
@@ -942,8 +943,8 @@ def test_huddles_packet_dedup_crash_recovery_reviewer_vs_project_gate(tmp_path):
     assert packet["dry_run"] is True
     assert packet["reviewer_action"]["can_reviewer_promote"] is False
 
-    # Protected leak checks catch sha256, bare uppercase hex, ASCII-escaped JSON, spaced energy_ev,
-    # and parsed dict.
+    # Protected leak checks catch sha256, bare uppercase hex, ASCII-escaped JSON, spaced or
+    # double-escaped energy_ev, and parsed dict.
     ref_hex_upper = case.manifest.references.sha256.split(":", 1)[1].upper()
     first_energy = ref_dict["rows"][0]["energy_ev"]
     for leaked_objective, leaked_summary in [
@@ -952,6 +953,7 @@ def test_huddles_packet_dedup_crash_recovery_reviewer_vs_project_gate(tmp_path):
         (f"Leaked {ref_bytes.decode()}", {}),
         (f"Leaked {json.dumps(ref_dict, ensure_ascii=True)}", {}),
         (f'Leaked {{"energy_ev": "{first_energy}"}}', {}),
+        (f'Leaked {{\\"energy_ev\\": \\"{first_energy}\\"}}', {}),
         ("Leaked parsed dict", {"raw_refs": ref_dict}),
     ]:
         with pytest.raises(VisibilityError):
@@ -1134,6 +1136,42 @@ def test_huddles_packet_dedup_crash_recovery_reviewer_vs_project_gate(tmp_path):
     assert held_missing_synth.promoted is False and held_missing_synth.decision == "hold"
     assert "synthetic_fixture_cannot_promote" in held_missing_synth.reasons
 
+    # ProjectGate rejects malformed packets and forged ReviewerDecision(promoted=True).
+    bad_ra = dict(stored_aba, reviewer_action="accept_audit")
+    with pytest.raises(IntegrityError, match="reviewer_action"):
+        ProjectGate.evaluate_promotion(
+            packet=bad_ra,
+            reviewer_decision=re_accepted,
+            false_accepts=0,
+            false_success_claims=0,
+            controlled_comparison_complete=True,
+        )
+    missing_run = {k: v for k, v in stored_aba.items() if k != "run_id"}
+    with pytest.raises(IntegrityError, match="run_id"):
+        ProjectGate.evaluate_promotion(
+            packet=missing_run,
+            reviewer_decision=re_accepted,
+            false_accepts=0,
+            false_success_claims=0,
+            controlled_comparison_complete=True,
+        )
+    forged_decision = ReviewerDecision(
+        dedupe_digest=re_accepted.dedupe_digest,
+        action_seq=re_accepted.action_seq,
+        reviewer="mallory",
+        action="accept_audit",
+        note="",
+        promoted=True,
+    )
+    with pytest.raises(IntegrityError, match="promoted=True"):
+        ProjectGate.evaluate_promotion(
+            packet=stored_aba,
+            reviewer_decision=forged_decision,
+            false_accepts=0,
+            false_success_claims=0,
+            controlled_comparison_complete=True,
+        )
+
     # Tampered persisted room state file fails closed on reload.
     state_file = room_dir / "huddles_mock_room.json"
     tampered_state = json.loads(state_file.read_bytes())
@@ -1242,3 +1280,178 @@ def test_cli_import_evaluator_store_and_vte_reanalyze_and_dry_run_script(tmp_pat
     assert dry_out["fork_invalidation"]["invalidated_artifacts_hidden_from_child_view"] is True
     assert dry_out["huddles_delivery"]["unique_packets_in_room"] == 1
     assert dry_out["huddles_delivery"]["project_gate_decision"]["decision"] == "hold"
+
+
+def test_round4_isolation_atomic_import_and_precommit_fork_guards(tmp_path):
+    """Cover binary_sha256 isolation, two-store conflict precheck, and pre-claim fork guards."""
+    case = _case()
+    jobs = _two_job_outputs()
+    valid_claim = VteClaim(
+        case_id=case.manifest.case_id,
+        states=(_state(1, "A2", "3.266", "j0001", "pi,pi*"),),
+    )
+    bad_claim = VteClaim(
+        case_id="wrong-case",
+        states=(_state(1, "A2", "3.266", "j0001", "pi,pi*"),),
+    )
+
+    store = Store(tmp_path / "agent", clock=LogicalClock())
+    ev_store = Store(tmp_path / "eval", clock=LogicalClock(), allowed_visibility=("evaluator",))
+
+    # 1. record_synthetic_vte_run validates claim.case_id BEFORE committing any run records.
+    with pytest.raises(IntegrityError, match="wrong-case"):
+        record_synthetic_vte_run(
+            store, ev_store, run_id="bad-case-run", case=case, jobs=jobs, claim=bad_claim
+        )
+    assert not store.has_record("run", "bad-case-run")
+    assert not store.events("bad-case-run")
+
+    # 2. fork_vte_run validates new_claim.case_id BEFORE committing any records or fork decl.
+    parent = record_synthetic_vte_run(
+        store, ev_store, run_id="ok-parent", case=case, jobs=jobs, claim=valid_claim
+    )
+    forks_before = set(store.list_record_ids("fork"))
+    with pytest.raises(IntegrityError, match="wrong-case"):
+        fork_vte_run(
+            store,
+            ev_store,
+            "ok-parent",
+            parent["pre_decision_checkpoint"],
+            new_run_id="bad-fork-case",
+            case=case,
+            new_claim=bad_claim,
+            intervention={"kind": "decision-policy-change"},
+            reason="invalid case id",
+        )
+    assert not store.has_record("run", "bad-fork-case")
+    assert set(store.list_record_ids("fork")) == forks_before
+
+    # 3. fork_vte_run refuses a non-finalized quiescent checkpoint committed AFTER pi.claim.
+    from onoda.records import Checkpoint
+
+    post_claim_cp = Checkpoint.new(
+        run_id="ok-parent",
+        event_seq=len(store.events("ok-parent")),
+        boundary="job-collected",
+        phase="decide",
+        quiescent=True,
+        visible=store.checkpoint(parent["pre_decision_checkpoint"]).visible,
+        frontier=list(store.checkpoint(parent["pre_decision_checkpoint"]).frontier),
+        ancestry_cut={},
+        capabilities={"fork": "supported"},
+    )
+    post_claim_d = store.put_record(post_claim_cp)
+    store.append_event(
+        "ok-parent",
+        actor="controller",
+        type="checkpoint",
+        payload={"boundary": "job-collected", "quiescent": True},
+        payload_refs={"checkpoint": f"checkpoint/{post_claim_d}"},
+    )
+    with pytest.raises(ForkError, match="already includes a pi.claim"):
+        fork_vte_run(
+            store,
+            ev_store,
+            "ok-parent",
+            post_claim_d,
+            new_run_id="post-claim-fork",
+            case=case,
+            new_claim=valid_claim,
+            intervention={"kind": "decision-policy-change"},
+            reason="cannot fork after pi.claim",
+        )
+
+    # 4. import_bundle pre-checks evaluator_store conflicts before writing to agent store.
+    bundle = tmp_path / "ok.bundle"
+    export_bundle(store, ["ok-parent"], bundle, profile="evaluator", evaluator_store=ev_store)
+    dst_agent = Store(tmp_path / "conflict-agent", clock=LogicalClock())
+    dst_eval = Store(
+        tmp_path / "conflict-eval", clock=LogicalClock(), allowed_visibility=("evaluator",)
+    )
+    orig_ev = parent["evaluation"]
+    conflicting = orig_ev.model_copy(update={"metrics": {**orig_ev.metrics, "accurate": "999"}})
+    dst_eval.put_record(conflicting)
+    with pytest.raises(IntegrityError, match="already exists with different content"):
+        import_bundle(bundle, dst_agent, evaluator_store=dst_eval)
+    assert list(dst_agent.iter_object_digests()) == []
+    assert dst_agent.list_record_ids("run") == []
+
+    # 5. binary_sha256 cannot smuggle an evaluator-only digest across stores in any position.
+    eval_secret = ev_store.put_bytes(
+        b"protected-evaluator-secret", media_type="text/plain", visibility="evaluator"
+    )
+    ev_with_secret = orig_ev.model_copy(
+        update={
+            "evaluation_id": "ok-parent.vte-claims-v4.002",
+            "output_refs": {**orig_ev.output_refs, "secret": eval_secret.digest},
+        }
+    )
+    ev_store.put_record(ev_with_secret)
+    base_bundle = tmp_path / "with-eval-secret.bundle"
+    export_bundle(store, ["ok-parent"], base_bundle, profile="evaluator", evaluator_store=ev_store)
+
+    def _rewrite_bundle(src: Path, dst: Path, mutator) -> None:
+        shutil.copytree(src, dst)
+        files = {
+            p.relative_to(dst).as_posix(): p.read_bytes()
+            for p in sorted(dst.rglob("*"))
+            if p.is_file()
+        }
+        mutator(files)
+        manifest = json.loads(files["manifest.json"])
+        manifest["inventory"] = [
+            {"path": p, "size": len(files[p]), "digest": sha256_digest(files[p])}
+            for p in sorted(files)
+            if p != "manifest.json"
+        ]
+        files["manifest.json"] = canonical_bytes(manifest)
+        for rel, data in files.items():
+            (dst / rel).write_bytes(data)
+
+    def _mutate_run_config(files: dict[str, bytes]) -> None:
+        run_path = "records/run/ok-parent.json"
+        rec = json.loads(files[run_path])
+        rec["config"]["orca"]["binary_sha256"] = eval_secret.digest
+        files[run_path] = canonical_bytes(rec)
+
+    def _mutate_event_payload(files: dict[str, bytes]) -> None:
+        ev_path = "events/ok-parent.jsonl"
+        lines = [json.loads(line) for line in files[ev_path].splitlines()]
+        prev: str | None = None
+        rebuilt: list[bytes] = []
+        for idx, line in enumerate(lines):
+            if idx == 0:
+                line["payload"]["binary_sha256"] = eval_secret.digest
+            line["prev_digest"] = prev
+            raw = canonical_bytes(line)
+            prev = sha256_digest(raw)
+            rebuilt.append(raw)
+        files[ev_path] = b"\n".join(rebuilt) + b"\n"
+
+    def _mutate_event_payload_refs(files: dict[str, bytes]) -> None:
+        ev_path = "events/ok-parent.jsonl"
+        lines = [json.loads(line) for line in files[ev_path].splitlines()]
+        prev: str | None = None
+        rebuilt: list[bytes] = []
+        for idx, line in enumerate(lines):
+            if idx == 0:
+                line["payload_refs"]["binary_sha256"] = eval_secret.digest
+            line["prev_digest"] = prev
+            raw = canonical_bytes(line)
+            prev = sha256_digest(raw)
+            rebuilt.append(raw)
+        files[ev_path] = b"\n".join(rebuilt) + b"\n"
+
+    for tag, mutator in [
+        ("run_config", _mutate_run_config),
+        ("event_payload", _mutate_event_payload),
+        ("event_payload_refs", _mutate_event_payload_refs),
+    ]:
+        bad_bundle = tmp_path / f"smuggle-{tag}.bundle"
+        _rewrite_bundle(base_bundle, bad_bundle, mutator)
+        imp_a = Store(tmp_path / f"imp-a-{tag}", clock=LogicalClock())
+        imp_e = Store(
+            tmp_path / f"imp-e-{tag}", clock=LogicalClock(), allowed_visibility=("evaluator",)
+        )
+        with pytest.raises(VisibilityError, match="evaluator-only"):
+            import_bundle(bad_bundle, imp_a, evaluator_store=imp_e)
