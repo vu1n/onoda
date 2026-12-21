@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import argparse
 import json
+import runpy
 import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -114,6 +117,8 @@ def test_pins_and_split():
                 },
             ),
         )
+    with pytest.raises(IntegrityError, match="required pinned digests missing"):
+        verify_pinned_files(ROOT, replace(spec, pinned_digests={}))
     with pytest.raises(CapabilityError):
         verify_split_isolation(HOLDOUT_CASES[:1], spec=spec)
     verify_split_isolation(HOLDOUT_CASES, spec=spec, candidate_frozen=True, allow_holdout=True)
@@ -162,6 +167,17 @@ def test_aggregate_and_handoff(tmp_path):
         event_time="2026-12-21T00:00:00Z",
     )
     assert docs["huddles_packet"]["schema"] == "onoda.huddles-review-packet/1"
+    packet = docs["huddles_packet"]
+    assert packet["replay_command"].startswith(".venv/bin/python ")
+    for arm, summary in report["arms"].items():
+        for key in (
+            "accurate_states",
+            "total_slots",
+            "false_success_claims",
+            "audit_false_accepts",
+            "jobs_failed",
+        ):
+            assert packet["audit_summary"]["arms"][arm][key] == summary[key]
     assert docs["shared_mapping"]["schema"] == "onoda.huddles-shared-mapping/1"
     export = docs["wade_outcomes_export"]
     assert export["schema_version"] == "huddles.analytics.outcomes.export/1"
@@ -169,6 +185,10 @@ def test_aggregate_and_handoff(tmp_path):
     assert all(row["task_family"] == "questdb-vte-memory-gap" for row in export["rows"])
     assert all(isinstance(row["known_spend_microdollars"], int) for row in export["rows"])
     assert all(row["room_name"] == "memory-gap" for row in export["rows"])
+    assert all(
+        row["model_paths"] == [[spec.frontier_model if row["arm_id"] == "F1" else spec.open_model]]
+        for row in export["rows"]
+    )
     with pytest.raises(VisibilityError):
         export_experiment_handoff(
             report,
@@ -326,3 +346,220 @@ def test_s1_run_with_pinned_m1_memory_is_accepted(tmp_path, monkeypatch):
     monkeypatch.setattr(agent, "get_record", get_record)
     report = aggregate_memory_gap_experiment(runs, _case_for, spec, telemetry)
     assert run_id in report["arms"]["M1"]["runs"]
+
+
+def test_telemetry_ignores_tool_receipts_and_rounds_up(tmp_path):
+    telemetry = runpy.run_path(str(CLI))["_telemetry"]
+    receipts = {
+        "decision": SimpleNamespace(
+            invocation_kind="decision",
+            metadata={"request_index": 0},
+            usage=SimpleNamespace(cost_usd="0.0012345"),
+        ),
+        "execution": SimpleNamespace(
+            invocation_kind="execution",
+            metadata={"request_index": 0},
+            usage=SimpleNamespace(cost_usd=None),
+        ),
+    }
+    store = SimpleNamespace(
+        events=lambda _run_id: [
+            SimpleNamespace(type="invocation.committed", payload={"invocation_id": key})
+            for key in receipts
+        ],
+        receipt=lambda key: receipts[key],
+        run_record=lambda _run_id: SimpleNamespace(config={}),
+    )
+    result = telemetry(store, "run", tmp_path)
+    assert result.cost_basis == "estimated"
+    assert result.cost_usd == "0.001235"
+
+
+def test_live_execution_rejects_non_executable_mpirun(tmp_path, monkeypatch):
+    execute = runpy.run_path(str(CLI))["_execute"]
+    orca = tmp_path / "orca"
+    orca.write_text("solver")
+    orca.chmod(0o700)
+    mpi_home = tmp_path / "mpi"
+    (mpi_home / "bin").mkdir(parents=True)
+    mpirun = mpi_home / "bin/mpirun"
+    mpirun.write_text("launcher")
+    mpirun.chmod(0o600)
+    spec = MemoryGapSpec()
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-only")
+    args = argparse.Namespace(
+        enable_live_execution=True,
+        provider="openrouter",
+        model=spec.open_model,
+        credential_env="OPENROUTER_API_KEY",
+        max_requests=spec.max_requests,
+        max_cost_usd="1",
+        total_budget_usd="1",
+        out_dir=tmp_path / "out",
+        orca_binary=orca,
+        mpi_home=mpi_home,
+    )
+    with pytest.raises(CapabilityError, match="OpenMPI binaries"):
+        execute(args, spec)
+
+
+@pytest.mark.parametrize("missing", ["memory", "ladder"])
+def test_live_run_requires_pinned_inputs(tmp_path, monkeypatch, missing):
+    import onoda.adapters.pi.vte_experiment as experiment
+
+    spec, runs, telemetry = _sample_runs(tmp_path)
+    agent, _evaluator, run_id, _arm = next(row for row in runs if row[3] == "M0")
+    run = agent.run_record(run_id)
+    task = agent.get_record("task", run.task)
+    inputs = dict(task.inputs)
+    if missing == "ladder":
+        inputs.update({"doc:memory-harness.md": spec.pinned_digests[experiment._HARNESS]})
+        inputs.pop("ladder", None)
+    monkeypatch.setattr(
+        agent,
+        "get_record",
+        lambda kind, record_id: (
+            task.model_copy(update={"inputs": inputs})
+            if kind == "task" and record_id == run.task
+            else Store.get_record(agent, kind, record_id)
+        ),
+    )
+    original = experiment._latest_vte_evaluation
+
+    def live_evaluation(evaluator, requested_run_id):
+        ev = original(evaluator, requested_run_id)
+        if requested_run_id == run_id:
+            return ev.model_copy(update={"metrics": {**ev.metrics, "synthetic": "false"}})
+        return ev
+
+    monkeypatch.setattr(experiment, "_latest_vte_evaluation", live_evaluation)
+    with pytest.raises(IntegrityError, match="memory documents|frozen task"):
+        aggregate_memory_gap_experiment(runs, _case_for, spec, telemetry)
+
+
+@pytest.mark.parametrize(
+    ("override", "value"),
+    [
+        ("report_reminder", False),
+        ("max_executions", 25),
+        ("max_requests", 201),
+        ("max_wall_seconds", 1801),
+        ("model", "wrong/model"),
+    ],
+)
+def test_live_run_requires_frozen_caps(tmp_path, monkeypatch, override, value):
+    import onoda.adapters.pi.vte_experiment as experiment
+
+    spec, runs, telemetry = _sample_runs(tmp_path)
+    agent, _evaluator, run_id, _arm = next(row for row in runs if row[3] == "M0")
+    original_run = agent.run_record
+    run = original_run(run_id)
+    task = agent.get_record("task", run.task)
+    inputs = {
+        **task.inputs,
+        "ladder": spec.pinned_digests[experiment._LADDER],
+        "doc:memory-harness.md": spec.pinned_digests[experiment._HARNESS],
+    }
+    config = {
+        **run.config,
+        "report_reminder": True,
+        "max_executions": spec.max_executions,
+        "max_requests": spec.max_requests,
+        "orca": {"max_wall_seconds": spec.max_wall_seconds},
+        "model": spec.open_model,
+    }
+    if override == "max_wall_seconds":
+        config["orca"][override] = value
+    else:
+        config[override] = value
+    monkeypatch.setattr(
+        agent,
+        "run_record",
+        lambda requested: (
+            original_run(requested).model_copy(update={"config": config})
+            if requested == run_id
+            else original_run(requested)
+        ),
+    )
+    monkeypatch.setattr(
+        agent,
+        "get_record",
+        lambda kind, record_id: (
+            task.model_copy(update={"inputs": inputs})
+            if kind == "task" and record_id == run.task
+            else Store.get_record(agent, kind, record_id)
+        ),
+    )
+    original_evaluation = experiment._latest_vte_evaluation
+
+    def live_evaluation(evaluator, requested_run_id):
+        ev = original_evaluation(evaluator, requested_run_id)
+        if requested_run_id == run_id:
+            return ev.model_copy(update={"metrics": {**ev.metrics, "synthetic": "false"}})
+        return ev
+
+    monkeypatch.setattr(experiment, "_latest_vte_evaluation", live_evaluation)
+    with pytest.raises(IntegrityError, match="frozen task or run config"):
+        aggregate_memory_gap_experiment(runs, _case_for, spec, telemetry)
+
+
+def test_holdout_gate_precedes_reference_access(tmp_path, monkeypatch):
+    spec, runs, telemetry = _sample_runs(tmp_path)
+    agent, evaluator, run_id, arm = runs[0]
+    original = agent.run_record
+    monkeypatch.setattr(
+        agent,
+        "run_record",
+        lambda requested: original(requested).model_copy(
+            update={"config": {**original(requested).config, "case_id": HOLDOUT_CASES[0]}}
+        ),
+    )
+    called = []
+
+    def case_for(case_id):
+        called.append(case_id)
+        return _case_for(case_id)
+
+    with pytest.raises(CapabilityError, match="holdout"):
+        aggregate_memory_gap_experiment(
+            [(agent, evaluator, run_id, arm)], case_for, spec, telemetry
+        )
+    assert called == []
+
+
+def test_pooled_abstentions_do_not_offset_overclaims(tmp_path, monkeypatch):
+    import onoda.adapters.pi.vte_experiment as experiment
+
+    spec, runs, telemetry = _sample_runs(tmp_path)
+    selected = [row for row in runs if row[3] == "M0"]
+    original = experiment._latest_vte_evaluation
+
+    def claims(evaluator, run_id):
+        ev = original(evaluator, run_id)
+        metrics = dict(ev.metrics)
+        metrics["coverage.total"] = "7"
+        metrics["count.claim.supported"] = "10" if run_id == selected[0][2] else "0"
+        return ev.model_copy(update={"metrics": metrics})
+
+    monkeypatch.setattr(experiment, "_latest_vte_evaluation", claims)
+    report = aggregate_memory_gap_experiment(selected, _case_for, spec, telemetry)
+    assert [row["abstentions"] for row in report["runs"]] == [0, 7]
+    assert report["arms"]["M0"]["abstentions"] == 7
+
+
+@pytest.mark.parametrize(
+    ("cost_usd", "cost_basis"),
+    [("0.50", "unpriced"), (None, "billed"), ("0.50", "unknown")],
+)
+def test_cost_basis_consistency(tmp_path, cost_usd, cost_basis):
+    spec, runs, telemetry = _sample_runs(tmp_path)
+    telemetry[runs[0][2]] = RunTelemetry(cost_usd=cost_usd, cost_basis=cost_basis)
+    with pytest.raises(IntegrityError, match="cost basis"):
+        aggregate_memory_gap_experiment(runs, _case_for, spec, telemetry)
+
+
+def test_submicrodollar_cost_rounds_up(tmp_path):
+    spec, runs, telemetry = _sample_runs(tmp_path)
+    telemetry[runs[0][2]] = RunTelemetry(cost_usd="0.371331600000000038", cost_basis="billed")
+    report = aggregate_memory_gap_experiment(runs, _case_for, spec, telemetry)
+    assert report["runs"][0]["cost_usd"] == "0.371332"

@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 from datetime import UTC, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -52,7 +52,7 @@ def _telemetry(store: Store, run_id: str, directory: Path) -> RunTelemetry:
         if event.type != "invocation.committed":
             continue
         receipt = store.receipt(event.payload["invocation_id"])
-        if receipt.metadata.get("request_index") is None:
+        if receipt.invocation_kind != "decision":
             continue
         if receipt.usage.cost_usd is None:
             unknown = True
@@ -69,7 +69,13 @@ def _telemetry(store: Store, run_id: str, directory: Path) -> RunTelemetry:
                 sum(e.duration_ms for e in executed if e.duration_ms is not None) + 999
             ) // 1000
     return RunTelemetry(
-        cost_usd=format(sum(costs, Decimal(0)), "f") if costs and not unknown else None,
+        cost_usd=(
+            format(
+                sum(costs, Decimal(0)).quantize(Decimal("0.000001"), rounding=ROUND_CEILING), "f"
+            )
+            if costs and not unknown
+            else None
+        ),
         cost_basis="estimated" if costs and not unknown else "unpriced",
         solver_wall_seconds=solver_seconds,
     )
@@ -158,7 +164,12 @@ def _execute(args: argparse.Namespace, spec: MemoryGapSpec) -> None:
     total_cap = _positive_usd(args.total_budget_usd, "--total-budget-usd")
     orca = Path(args.orca_binary or Path.home() / "code/onoda/orca-6.1.1/orca")
     mpi = Path(args.mpi_home or Path.home() / "code/onoda/orca-openmpi")
-    if not orca.is_file() or not os.access(orca, os.X_OK) or not (mpi / "bin/mpirun").is_file():
+    if (
+        not orca.is_file()
+        or not os.access(orca, os.X_OK)
+        or not (mpi / "bin/mpirun").is_file()
+        or not os.access(mpi / "bin/mpirun", os.X_OK)
+    ):
         raise CapabilityError("ORCA and OpenMPI binaries must exist before live execution")
     verify_pinned_files(ROOT, spec)
     out = args.out_dir.resolve()

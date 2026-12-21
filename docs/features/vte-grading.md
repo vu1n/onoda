@@ -79,3 +79,6 @@ end-to-end test assembles these inputs offline; the experiment runner is the liv
   handoff includes no reference bytes; unknown spend suppresses ranking.
 - Memory-gap live runs use Pi variant `S1` for every arm. The run id and task's pinned
   `doc:memory-*` inputs distinguish M0 from M1/F1; synthetic fixture tasks omit those docs.
+  Split isolation runs before evaluator reference access. Live runs require pinned ladder and
+  memory inputs plus frozen caps and model; synthetic tasks with memory inputs still obey arm
+  isolation. Sum abstentions per run and round Pi spend upward to whole microdollars.

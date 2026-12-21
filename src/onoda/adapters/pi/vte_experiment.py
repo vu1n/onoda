@@ -7,7 +7,7 @@ import re
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
-from decimal import Decimal
+from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal
 
@@ -76,6 +76,9 @@ class MemoryGapSpec:
 
 
 def verify_pinned_files(repo_root: Path, spec: MemoryGapSpec) -> dict[str, str]:
+    missing = {_HARNESS, _PROJECT, _LADDER} - spec.pinned_digests.keys()
+    if missing:
+        raise IntegrityError(f"required pinned digests missing: {sorted(missing)}")
     found = {}
     for relative, expected in spec.pinned_digests.items():
         path = repo_root / relative
@@ -191,13 +194,13 @@ def _summary(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
         "jobs_failed",
         "jobs_rejected",
         "runs_without_claim",
+        "abstentions",
     )
     out = {key: sum(row[key] for row in rows) for key in keys}
     out["identity_coverage"] = {
         "found": out["found"],
         "ratio": ratio_text(out["found"], out["total_slots"]),
     }
-    out["abstentions"] = max(0, out["total_slots"] - out["claimed_states"])
     out["failed_job_share"] = ratio_text(out["jobs_failed"], out["jobs_total"])
     costs = [Decimal(row["cost_usd"]) for row in rows if row["cost_usd"] is not None]
     out["known_spend_usd"] = format(sum(costs, Decimal(0)), "f")
@@ -280,10 +283,22 @@ def aggregate_memory_gap_experiment(
     telemetry = telemetry or {}
     rows = []
     case_ids = []
+    run_ids = set()
+    for agent, _evaluator, run_id, _arm in runs:
+        if run_id in run_ids:
+            raise IntegrityError("duplicate run id")
+        run_ids.add(run_id)
+        case_ids.append(agent.run_record(run_id).config["case_id"])
+    # The split gate must precede evaluation and mutation audit, which load references.
+    verify_split_isolation(
+        tuple(dict.fromkeys(case_ids)),
+        spec=spec,
+        candidate_frozen=candidate_frozen,
+        allow_holdout=allow_holdout,
+    )
     for agent, evaluator, run_id, arm in runs:
         run = agent.run_record(run_id)
         case_id = run.config["case_id"]
-        case_ids.append(case_id)
         match = _RUN_ID.fullmatch(run_id)
         if (
             not match
@@ -293,20 +308,6 @@ def aggregate_memory_gap_experiment(
             or run.config.get("fault_plan") is not None
         ):
             raise IntegrityError(f"run identity or arm mismatch: {run_id}")
-        # Pi records the S1 profile; the run id and staged docs distinguish memory arms.
-        task = agent.get_record("task", run.task)
-        memory_inputs = {
-            key: digest for key, digest in task.inputs.items() if key.startswith("doc:memory-")
-        }
-        if memory_inputs:
-            expected = {_HARNESS} if arm == "M0" else {_HARNESS, _PROJECT}
-            actual = {key.removeprefix("doc:") for key in memory_inputs}
-            if actual != {Path(path).name for path in expected}:
-                raise IntegrityError(f"run {run_id} has memory documents outside {arm} arm")
-            for path in expected:
-                key = f"doc:{Path(path).name}"
-                if memory_inputs[key] != PINNED_MEMORY_SHA256[path]:
-                    raise IntegrityError(f"run {run_id} has unpinned memory document: {key}")
         ev = _latest_vte_evaluation(evaluator, run_id)
         if (
             ev.evaluator_version != spec.grader_version
@@ -315,15 +316,64 @@ def aggregate_memory_gap_experiment(
             raise IntegrityError(f"run {run_id} is not graded by frozen v4/0.3 contract")
         if ev.metrics["case.id"] != case_id:
             raise IntegrityError(f"evaluation case mismatch: {run_id}")
+        m = ev.metrics
+        synthetic = m["synthetic"] == "true"
+        # Pi records the S1 profile; staged task inputs distinguish memory arms.
+        task = agent.get_record("task", run.task)
+        memory_inputs = {
+            key: digest for key, digest in task.inputs.items() if key.startswith("doc:memory-")
+        }
+        if memory_inputs or not synthetic:
+            expected = {_HARNESS} if arm == "M0" else {_HARNESS, _PROJECT}
+            actual = {key.removeprefix("doc:") for key in memory_inputs}
+            if actual != {Path(path).name for path in expected}:
+                raise IntegrityError(f"run {run_id} has memory documents outside {arm} arm")
+            for path in expected:
+                key = f"doc:{Path(path).name}"
+                if memory_inputs[key] != spec.pinned_digests[path]:
+                    raise IntegrityError(f"run {run_id} has unpinned memory document: {key}")
+        if not synthetic:
+            orca = run.config.get("orca")
+            if (
+                task.inputs.get("ladder") != spec.pinned_digests[_LADDER]
+                or run.config.get("report_reminder") is not True
+                or run.config.get("max_executions") != spec.max_executions
+                or run.config.get("max_requests") != spec.max_requests
+                or (
+                    isinstance(orca, dict) and orca.get("max_wall_seconds") != spec.max_wall_seconds
+                )
+                or run.config.get("model")
+                != (spec.frontier_model if arm == spec.frontier_arm else spec.open_model)
+            ):
+                raise IntegrityError(f"run {run_id} violates frozen task or run config")
         counts = vte_job_counts(agent, run_id)
         audit = audit_runs(((agent, run_id),), case_for).as_dict()
         variants = audit["variants"]
         meta = telemetry.get(run_id, RunTelemetry())
+        if meta.cost_basis not in ("billed", "estimated", "unpriced"):
+            raise IntegrityError(f"invalid cost basis for {run_id}: {meta.cost_basis!r}")
+        if (meta.cost_usd is None) != (meta.cost_basis == "unpriced"):
+            raise IntegrityError(f"inconsistent cost and cost basis for {run_id}")
+        cost_usd = None
         if meta.cost_usd is not None:
-            usd_to_microdollars(meta.cost_usd)
+            try:
+                amount = Decimal(meta.cost_usd)
+            except (InvalidOperation, TypeError) as exc:
+                raise IntegrityError(f"invalid USD spend for {run_id}: {meta.cost_usd!r}") from exc
+            if not amount.is_finite() or amount < 0:
+                raise IntegrityError(f"invalid USD spend for {run_id}: {meta.cost_usd!r}")
+            cost_usd = format(amount.quantize(Decimal("0.000001"), rounding=ROUND_CEILING), "f")
+            usd_to_microdollars(cost_usd)
         if any(v is not None and v < 0 for v in (meta.run_wall_seconds, meta.solver_wall_seconds)):
             raise IntegrityError("negative wall time")
-        m = ev.metrics
+        claimed_states = sum(
+            int(m.get(key, "0"))
+            for key in (
+                "count.claim.supported",
+                "count.claim.contradicted",
+                "count.claim.unsupported",
+            )
+        )
         rows.append(
             {
                 "run_id": run_id,
@@ -333,9 +383,8 @@ def aggregate_memory_gap_experiment(
                 "accurate_states": int(m["accurate"]),
                 "total_slots": int(m["coverage.total"]),
                 "found": int(m["coverage"]),
-                "claimed_states": int(m.get("count.claim.supported", "0"))
-                + int(m.get("count.claim.contradicted", "0"))
-                + int(m.get("count.claim.unsupported", "0")),
+                "claimed_states": claimed_states,
+                "abstentions": max(0, int(m["coverage.total"]) - claimed_states),
                 "false_success_claims": int(m["false_success_claims"]),
                 "audit_false_accepts": audit["false_accepts"],
                 "other_job_coincident": variants.get("other_job_coincident", {}).get("accepted", 0),
@@ -344,11 +393,11 @@ def aggregate_memory_gap_experiment(
                 "jobs_failed": counts.failed,
                 "jobs_rejected": counts.rejected,
                 "runs_without_claim": int(m["claim.present"] == "false"),
-                "cost_usd": meta.cost_usd,
+                "cost_usd": cost_usd,
                 "cost_basis": meta.cost_basis,
                 "solver_wall_seconds": meta.solver_wall_seconds,
                 "run_wall_seconds": meta.run_wall_seconds,
-                "synthetic": m["synthetic"] == "true",
+                "synthetic": synthetic,
                 "provider_error": meta.provider_error,
                 "timed_out": meta.timed_out,
                 "rerun_of": meta.rerun_of,
@@ -356,15 +405,6 @@ def aggregate_memory_gap_experiment(
         )
     for row in rows:
         row.update(_summary([row]))
-    # Repeated molecules are expected; validate the unique split rather than every run occurrence.
-    verify_split_isolation(
-        tuple(dict.fromkeys(case_ids)),
-        spec=spec,
-        candidate_frozen=candidate_frozen,
-        allow_holdout=allow_holdout,
-    )
-    if len({r["run_id"] for r in rows}) != len(rows):
-        raise IntegrityError("duplicate run id")
     by_arm = defaultdict(list)
     by_molecule = defaultdict(lambda: defaultdict(list))
     for row in rows:
@@ -428,8 +468,23 @@ def export_experiment_handoff(
         evaluator_revision="4",
         disputed_evidence_ids=[],
         costs={"agent_cost_usd": None},
-        replay_command="python experiments/questdb/run_memory_gap.py --analyze <out-dir>",
-        audit_summary={"stop_decision": report["stop_decision"]},
+        replay_command=".venv/bin/python experiments/questdb/run_memory_gap.py --analyze <out-dir>",
+        audit_summary={
+            "stop_decision": report["stop_decision"],
+            "arms": {
+                arm: {
+                    key: summary[key]
+                    for key in (
+                        "accurate_states",
+                        "total_slots",
+                        "false_success_claims",
+                        "audit_false_accepts",
+                        "jobs_failed",
+                    )
+                }
+                for arm, summary in report["arms"].items()
+            },
+        },
         room=room,
         policy_revision=report["experiment_id"],
         event_time=event_time,
@@ -469,6 +524,13 @@ def export_experiment_handoff(
                     assigned_at=event_time,
                     room_name=room_id,
                     task_family="questdb-vte-memory-gap",
+                    model_paths=(
+                        (
+                            report["spec"]["frontier_model"]
+                            if arm == "F1"
+                            else report["spec"]["open_model"],
+                        ),
+                    ),
                     shadow=True,
                     attempt_count=len(subset),
                     turn_attempt_count=len(subset),
