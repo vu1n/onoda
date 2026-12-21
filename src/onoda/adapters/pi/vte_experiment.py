@@ -233,8 +233,11 @@ def _stop_decision(
     actual = {
         r["run_id"] for r in run_rows if r["arm"] in spec.arms and r["case_id"] in spec.dev_cases
     }
-    complete = actual == expected and len(actual) == len(
-        [r for r in run_rows if r["arm"] in spec.arms and r["case_id"] in spec.dev_cases]
+    dev_rows = [r for r in run_rows if r["arm"] in spec.arms and r["case_id"] in spec.dev_cases]
+    complete = (
+        actual == expected
+        and len(actual) == len(dev_rows)
+        and all(r["completed"] for r in dev_rows)
     )
     reasons = []
     if any(r["false_success_claims"] for r in run_rows):
@@ -243,6 +246,8 @@ def _stop_decision(
         reasons.append("audit_false_accepts")
     if holdout_before_freeze:
         reasons.append("holdout_before_candidate_freeze")
+    if any(not r["completed"] for r in dev_rows):
+        reasons.append("incomplete_run")
     if not complete:
         reasons.append("incomplete_paired_design")
     worsening = any(
@@ -357,6 +362,16 @@ def aggregate_memory_gap_experiment(
         audits_by_arm[arm].append(audit)
         variants = audit["variants"]
         meta = telemetry.get(run_id, RunTelemetry())
+        has_finalized = any(cp.boundary == "finalized" for _, _, cp in agent.checkpoints(run_id))
+        spool_complete = all(
+            event.payload.get("complete") is not False
+            and event.payload.get("status") in (None, "settled", "completed", "ok")
+            for event in agent.events(run_id)
+            if event.type == "pi.spool-end"
+        )
+        completed = (
+            has_finalized and spool_complete and not meta.provider_error and not meta.timed_out
+        )
         if meta.cost_basis not in ("billed", "estimated", "unpriced"):
             raise IntegrityError(f"invalid cost basis for {run_id}: {meta.cost_basis!r}")
         if (meta.cost_usd is None) != (meta.cost_basis == "unpriced"):
@@ -412,6 +427,7 @@ def aggregate_memory_gap_experiment(
                 "synthetic": synthetic,
                 "provider_error": meta.provider_error,
                 "timed_out": meta.timed_out,
+                "completed": completed,
                 "rerun_of": meta.rerun_of,
             }
         )

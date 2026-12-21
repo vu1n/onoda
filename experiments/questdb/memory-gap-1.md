@@ -71,6 +71,7 @@ Authorized live M0/M1 screening only (all caps and credentials explicit):
   --enable-live-execution --provider openrouter --model deepseek/deepseek-v4-flash \
   --credential-env OPENROUTER_API_KEY --max-requests 200 \
   --max-cost-usd 1.00 --total-budget-usd 56.00 \
+  --parallel 4 \
   --out-dir /tmp/questdb-memory-gap-1 \
   --orca-binary "$HOME/code/onoda/orca-6.1.1/orca" \
   --mpi-home "$HOME/code/onoda/orca-openmpi"

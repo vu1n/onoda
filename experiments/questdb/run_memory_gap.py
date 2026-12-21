@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import UTC, datetime
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from pathlib import Path
@@ -43,9 +44,16 @@ def _case_for(case_id: str):
 
 
 def _telemetry(store: Store, run_id: str, directory: Path) -> RunTelemetry:
+    summary_file = directory / "run.json"
+    summary = json.loads(summary_file.read_text()) if summary_file.exists() else {}
+    provider_error = summary.get("status") == "provider-error"
+    timed_out = summary.get("status") == "timeout" or summary.get("complete") is False
     meta_file = directory / "telemetry.json"
     if meta_file.exists():
-        return RunTelemetry(**json.loads(meta_file.read_text()))
+        saved = json.loads(meta_file.read_text())
+        if summary_file.exists():
+            saved.update(provider_error=provider_error, timed_out=timed_out)
+        return RunTelemetry(**saved)
     costs = []
     unknown = False
     for event in store.events(run_id):
@@ -78,6 +86,8 @@ def _telemetry(store: Store, run_id: str, directory: Path) -> RunTelemetry:
         ),
         cost_basis="estimated" if costs and not unknown else "unpriced",
         solver_wall_seconds=solver_seconds,
+        provider_error=provider_error,
+        timed_out=timed_out,
     )
 
 
@@ -99,12 +109,11 @@ def analyze(out_dir: Path, spec: MemoryGapSpec) -> dict:
         raise IntegrityError(f"no completed run stores under {out_dir / 'runs'}")
     report = aggregate_memory_gap_experiment(runs, _case_for, spec, telemetry=telemetry)
     event_time = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    needles = tuple(
-        needle
-        for path in (ROOT / "cases-dev" / "questdb").glob("*/references.json")
-        for data in (path.read_bytes(),)
-        for needle in (data, sha256_digest(data))
-    )
+    needles = []
+    for case_id in sorted(report["molecules"]):
+        path = ROOT / "cases-dev" / "questdb" / case_id.removeprefix("questdb-") / "references.json"
+        data = path.read_bytes()
+        needles.extend((data, sha256_digest(data)))
     handoff = export_experiment_handoff(
         report,
         room="local-mock://questdb-memory-gap",
@@ -133,7 +142,127 @@ def _positive_usd(value: str | None, flag: str) -> Decimal:
     return amount
 
 
+def _run_cell(cell, out, work_prefix, args, spec, orca, mpi, per_run_cap):
+    directory = out / "runs" / cell.run_id
+    directory.mkdir(parents=True)
+    work = Path("/tmp") / f"qmg-{work_prefix}-{cell.order_index}"
+    if work.exists():
+        raise CapabilityError(f"work directory already exists: {work}")
+    cmd = [
+        sys.executable,
+        "-m",
+        "onoda",
+        "pi",
+        "run-vte",
+        cell.case_id,
+        "--variant",
+        "S1",
+        "--run-id",
+        cell.run_id,
+        "--store",
+        str(directory / "store"),
+        "--work-dir",
+        str(work),
+        "--live",
+        "--provider",
+        args.provider,
+        "--model",
+        args.model,
+        "--credential-env",
+        args.credential_env,
+        "--max-requests",
+        str(args.max_requests),
+        "--max-cost-usd",
+        str(per_run_cap),
+        "--enable-live-execution",
+        "--orca-binary",
+        str(orca),
+        "--orca-work-root",
+        str(directory / "jobs"),
+        "--orca-cache",
+        str(directory / "orca-cache"),
+        "--orca-mpi-home",
+        str(mpi),
+        "--max-wall-seconds",
+        str(spec.max_wall_seconds),
+        "--max-executions",
+        str(spec.max_executions),
+        "--timeout",
+        str(spec.timeout_seconds),
+        "--ladder",
+        str(ROOT / cell.ladder_file),
+        "--report-reminder",
+    ]
+    for doc in cell.memory_files:
+        cmd.extend(("--doc", str(ROOT / doc)))
+    started = time.monotonic()
+    run = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, check=False)
+    (directory / "run.json").write_text(run.stdout)
+    (directory / "run.err").write_text(run.stderr)
+    if run.returncode:
+        raise RuntimeError(f"{cell.run_id} run-vte failed ({run.returncode}): {run.stderr[-1000:]}")
+    run_summary = json.loads((directory / "run.json").read_text())
+    evaluate = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "onoda",
+            "pi",
+            "evaluate-vte",
+            cell.run_id,
+            "--store",
+            str(directory / "store"),
+            "--evaluator-store",
+            str(directory / "evaluator"),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if evaluate.returncode:
+        raise RuntimeError(f"{cell.run_id} evaluate-vte failed: {evaluate.stderr[-1000:]}")
+    (directory / "evaluate.json").write_text(evaluate.stdout)
+    audit = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "onoda",
+            "vte",
+            "audit",
+            cell.run_id,
+            "--store",
+            str(directory / "store"),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if audit.returncode:
+        raise RuntimeError(f"{cell.run_id} audit failed: {audit.stderr[-1000:]}")
+    (directory / "audit.json").write_text(audit.stdout)
+    store = Store(directory / "store")
+    meta = _telemetry(store, cell.run_id, directory)
+    meta = RunTelemetry(
+        cost_usd=meta.cost_usd,
+        cost_basis=meta.cost_basis,
+        run_wall_seconds=int(time.monotonic() - started),
+        solver_wall_seconds=meta.solver_wall_seconds,
+        provider_error=run_summary.get("status") == "provider-error",
+        timed_out=run_summary.get("status") == "timeout" or run_summary.get("complete") is False,
+    )
+    (directory / "telemetry.json").write_text(_json(meta.__dict__))
+    return (
+        meta,
+        int(json.loads(evaluate.stdout)["false_success_claims"]),
+        int(json.loads(audit.stdout)["false_accepts"]),
+    )
+
+
 def _execute(args: argparse.Namespace, spec: MemoryGapSpec) -> None:
+    if not 1 <= args.parallel <= 4:
+        raise CapabilityError("--parallel must be between 1 and 4")
     required = (
         "provider",
         "model",
@@ -179,132 +308,62 @@ def _execute(args: argparse.Namespace, spec: MemoryGapSpec) -> None:
         raise CapabilityError(
             "live out-dir must be empty; resumptions need a separate reviewed plan"
         )
-    # Reserve the full per-run cap up front, so unknown billing cannot bypass the total budget.
+    # The main thread owns reservations and spend; workers only run isolated cells.
     spent = Decimal(0)
     schedule = build_paired_schedule(spec)
     work_prefix = hashlib.sha256(str(out).encode()).hexdigest()[:8]
-    for cell in schedule:
-        if spent + per_run_cap > total_cap:
-            raise CapabilityError("total budget cannot reserve the next run")
-        directory = out / "runs" / cell.run_id
-        directory.mkdir(parents=True)
-        work = Path("/tmp") / f"qmg-{work_prefix}-{cell.order_index}"
-        if work.exists():
-            raise CapabilityError(f"work directory already exists: {work}")
-        cmd = [
-            sys.executable,
-            "-m",
-            "onoda",
-            "pi",
-            "run-vte",
-            cell.case_id,
-            "--variant",
-            "S1",
-            "--run-id",
-            cell.run_id,
-            "--store",
-            str(directory / "store"),
-            "--work-dir",
-            str(work),
-            "--live",
-            "--provider",
-            args.provider,
-            "--model",
-            args.model,
-            "--credential-env",
-            args.credential_env,
-            "--max-requests",
-            str(args.max_requests),
-            "--max-cost-usd",
-            str(per_run_cap),
-            "--enable-live-execution",
-            "--orca-binary",
-            str(orca),
-            "--orca-work-root",
-            str(directory / "jobs"),
-            "--orca-cache",
-            str(directory / "orca-cache"),
-            "--orca-mpi-home",
-            str(mpi),
-            "--max-wall-seconds",
-            str(spec.max_wall_seconds),
-            "--max-executions",
-            str(spec.max_executions),
-            "--timeout",
-            str(spec.timeout_seconds),
-            "--ladder",
-            str(ROOT / cell.ladder_file),
-            "--report-reminder",
-        ]
-        for doc in cell.memory_files:
-            cmd.extend(("--doc", str(ROOT / doc)))
-        started = time.monotonic()
-        run = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, check=False)
-        (directory / "run.json").write_text(run.stdout)
-        (directory / "run.err").write_text(run.stderr)
-        if run.returncode:
-            raise RuntimeError(
-                f"{cell.run_id} run-vte failed ({run.returncode}): {run.stderr[-1000:]}"
-            )
-        evaluate = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "onoda",
-                "pi",
-                "evaluate-vte",
-                cell.run_id,
-                "--store",
-                str(directory / "store"),
-                "--evaluator-store",
-                str(directory / "evaluator"),
-            ],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if evaluate.returncode:
-            raise RuntimeError(f"{cell.run_id} evaluate-vte failed: {evaluate.stderr[-1000:]}")
-        (directory / "evaluate.json").write_text(evaluate.stdout)
-        audit = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "onoda",
-                "vte",
-                "audit",
-                cell.run_id,
-                "--store",
-                str(directory / "store"),
-            ],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if audit.returncode:
-            raise RuntimeError(f"{cell.run_id} audit failed: {audit.stderr[-1000:]}")
-        (directory / "audit.json").write_text(audit.stdout)
-        store = Store(directory / "store")
-        meta = _telemetry(store, cell.run_id, directory)
-        meta = RunTelemetry(
-            cost_usd=meta.cost_usd,
-            cost_basis=meta.cost_basis,
-            run_wall_seconds=int(time.monotonic() - started),
-            solver_wall_seconds=meta.solver_wall_seconds,
-        )
-        (directory / "telemetry.json").write_text(_json(meta.__dict__))
+
+    def check_result(cell, result):
+        nonlocal spent
+        meta, false_success_claims, false_accepts = result
         if meta.cost_usd is None:
             raise CapabilityError(f"{cell.run_id}: unpriced run; cannot enforce total budget")
         spent += Decimal(meta.cost_usd)
         if spent > total_cap:
             raise CapabilityError("total spend exceeded --total-budget-usd")
-        if (
-            int(json.loads(evaluate.stdout)["false_success_claims"]) > 0
-            or json.loads(audit.stdout)["false_accepts"] > 0
-        ):
+        if false_success_claims > 0 or false_accepts > 0:
             raise CapabilityError(f"{cell.run_id}: false success or audit false accept; stopped")
+
+    if args.parallel == 1:
+        for cell in schedule:
+            if spent + per_run_cap > total_cap:
+                raise CapabilityError("total budget cannot reserve the next run")
+            check_result(
+                cell, _run_cell(cell, out, work_prefix, args, spec, orca, mpi, per_run_cap)
+            )
+    else:
+        with ThreadPoolExecutor(max_workers=args.parallel) as executor:
+            pending = {}
+            in_flight_reserved = Decimal(0)
+            next_index = 0
+            error = None
+            while pending or (next_index < len(schedule) and error is None):
+                while error is None and next_index < len(schedule) and len(pending) < args.parallel:
+                    if spent + in_flight_reserved + per_run_cap > total_cap:
+                        if not pending:
+                            error = CapabilityError("total budget cannot reserve the next run")
+                        break
+                    cell = schedule[next_index]
+                    in_flight_reserved += per_run_cap
+                    pending[
+                        executor.submit(
+                            _run_cell, cell, out, work_prefix, args, spec, orca, mpi, per_run_cap
+                        )
+                    ] = cell
+                    next_index += 1
+                if not pending:
+                    break
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    cell = pending.pop(future)
+                    in_flight_reserved -= per_run_cap
+                    try:
+                        check_result(cell, future.result())
+                    except Exception as exc:
+                        if error is None:
+                            error = exc
+            if error is not None:
+                raise error
     analyze(out, spec)
 
 
@@ -324,10 +383,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-dir", type=Path)
     parser.add_argument("--orca-binary")
     parser.add_argument("--mpi-home")
+    parser.add_argument("--parallel", type=int, default=1)
     args = parser.parse_args(argv)
     spec = MemoryGapSpec()
     try:
         verify_pinned_files(ROOT, spec)
+        if not 1 <= args.parallel <= 4:
+            raise CapabilityError("--parallel must be between 1 and 4")
         if args.plan:
             print(
                 _json(

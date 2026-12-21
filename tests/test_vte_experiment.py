@@ -237,6 +237,42 @@ def test_partial_dev_subset_stops_without_missing_molecule_error(tmp_path):
     assert "incomplete_paired_design" in decision["stop_reasons"]
 
 
+@pytest.mark.parametrize("incomplete", ["timed_out", "provider_error", "checkpoint", "spool"])
+def test_incomplete_run_blocks_screening(tmp_path, monkeypatch, incomplete):
+    from onoda.adapters.pi.vte_experiment import _stop_decision
+
+    spec, runs, telemetry = _sample_runs(tmp_path)
+    agent, _evaluator, run_id, _arm = next(row for row in runs if row[3] == "M1")
+    if incomplete in ("timed_out", "provider_error"):
+        telemetry[run_id] = replace(telemetry[run_id], **{incomplete: True})
+    elif incomplete == "checkpoint":
+        original = agent.checkpoints
+        monkeypatch.setattr(
+            agent,
+            "checkpoints",
+            lambda requested: [
+                item for item in original(requested) if item[2].boundary != "finalized"
+            ],
+        )
+    else:
+        original = agent.events
+        monkeypatch.setattr(
+            agent,
+            "events",
+            lambda requested: [
+                *original(requested),
+                SimpleNamespace(type="pi.spool-end", payload={"status": "provider-error"}),
+            ],
+        )
+    report = aggregate_memory_gap_experiment(runs, _case_for, spec, telemetry)
+    assert next(row for row in report["runs"] if row["run_id"] == run_id)["completed"] is False
+    report["synthetic"] = False
+    decision = _stop_decision(report, spec, False)
+    assert "incomplete_run" in decision["stop_reasons"]
+    assert decision["screening_passed"] is False
+    assert decision["promotion_recommendation"] != "ready_for_frontier_or_freeze"
+
+
 def test_audit_runs_once_per_run(tmp_path, monkeypatch):
     import onoda.adapters.pi.vte_experiment as experiment
 
@@ -269,6 +305,15 @@ def test_cli_fails_closed_and_plan_contract():
             text=True,
         )
         assert result.returncode == 2
+    for parallel in ("0", "5"):
+        result = subprocess.run(
+            [sys.executable, str(CLI), "--plan", "--parallel", parallel],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 2
+        assert "--parallel" in result.stderr
 
 
 def test_cli_analyze_writes_protected_handoff(tmp_path):
@@ -307,6 +352,25 @@ def test_cli_analyze_writes_protected_handoff(tmp_path):
     )
     for document in (packet, mapping, export):
         check_packet_leaks(document, protected_needles=needles, allow_floats=True)
+
+
+def test_analyze_does_not_read_holdout_references(tmp_path, monkeypatch):
+    analyze = runpy.run_path(str(CLI))["analyze"]
+    out = tmp_path / "experiment"
+    _sample_runs(out / "runs")
+    forbidden = {
+        ROOT / "cases-dev" / "questdb" / case_id.removeprefix("questdb-") / "references.json"
+        for case_id in HOLDOUT_CASES
+    }
+    original = Path.read_bytes
+
+    def guarded_read(path):
+        assert path not in forbidden, f"holdout reference accessed: {path}"
+        return original(path)
+
+    monkeypatch.setattr(Path, "read_bytes", guarded_read)
+    report = analyze(out, replace(MemoryGapSpec(), repeats=1))
+    assert set(report["molecules"]) == set(DEV_CASES)
 
 
 def test_m0_task_with_project_memory_is_rejected(tmp_path, monkeypatch):
@@ -402,6 +466,17 @@ def test_telemetry_ignores_tool_receipts_and_rounds_up(tmp_path):
     assert result.cost_usd == "0.001235"
 
 
+def test_telemetry_reads_incomplete_run_summary(tmp_path):
+    telemetry = runpy.run_path(str(CLI))["_telemetry"]
+    (tmp_path / "run.json").write_text(json.dumps({"complete": False, "status": "timeout"}))
+    store = SimpleNamespace(
+        events=lambda _run_id: [],
+        run_record=lambda _run_id: SimpleNamespace(config={}),
+    )
+    result = telemetry(store, "run", tmp_path)
+    assert result.timed_out is True
+
+
 def test_live_execution_rejects_non_executable_mpirun(tmp_path, monkeypatch):
     execute = runpy.run_path(str(CLI))["_execute"]
     orca = tmp_path / "orca"
@@ -425,9 +500,55 @@ def test_live_execution_rejects_non_executable_mpirun(tmp_path, monkeypatch):
         out_dir=tmp_path / "out",
         orca_binary=orca,
         mpi_home=mpi_home,
+        parallel=1,
     )
     with pytest.raises(CapabilityError, match="OpenMPI binaries"):
         execute(args, spec)
+
+
+@pytest.mark.parametrize("stop", ["budget", "false_success", "audit_false_accept", "unpriced"])
+def test_parallel_execution_stops_new_cells_after_active_settles(tmp_path, monkeypatch, stop):
+    execute = runpy.run_path(str(CLI))["_execute"]
+    orca = tmp_path / "orca"
+    orca.write_text("solver")
+    orca.chmod(0o700)
+    mpi_home = tmp_path / "mpi"
+    (mpi_home / "bin").mkdir(parents=True)
+    mpirun = mpi_home / "bin/mpirun"
+    mpirun.write_text("launcher")
+    mpirun.chmod(0o700)
+    spec = replace(MemoryGapSpec(), repeats=1)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-only")
+    args = argparse.Namespace(
+        enable_live_execution=True,
+        provider="openrouter",
+        model=spec.open_model,
+        credential_env="OPENROUTER_API_KEY",
+        max_requests=spec.max_requests,
+        max_cost_usd="1",
+        total_budget_usd="2",
+        out_dir=tmp_path / "out",
+        orca_binary=orca,
+        mpi_home=mpi_home,
+        parallel=2,
+    )
+    started = []
+
+    def fake_run_cell(cell, *_args):
+        started.append(cell.run_id)
+        return (
+            RunTelemetry(
+                cost_usd=None if stop == "unpriced" else "1",
+                cost_basis="unpriced" if stop == "unpriced" else "estimated",
+            ),
+            int(stop == "false_success"),
+            int(stop == "audit_false_accept"),
+        )
+
+    monkeypatch.setitem(execute.__globals__, "_run_cell", fake_run_cell)
+    with pytest.raises(CapabilityError):
+        execute(args, spec)
+    assert len(started) == 2
 
 
 @pytest.mark.parametrize("missing", ["memory", "ladder"])

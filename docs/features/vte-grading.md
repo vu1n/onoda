@@ -76,7 +76,11 @@ end-to-end test assembles these inputs offline; the experiment runner is the liv
 
 - The memory-gap experiment keeps the 56-slot paired dev design separate from the
   #52 hill climb and blocks holdout until candidate freeze. Its offline Huddles/Wade
-  handoff includes no reference bytes; unknown spend suppresses ranking.
+  handoff includes no reference bytes; dev analysis reads only dev references.
+  Unknown spend suppresses ranking. A complete paired design requires every run's
+  finalized checkpoint, settled spool, and run summary without timeout or provider
+  error. Parallel live execution reserves the full cap for every in-flight run;
+  stop conditions settle active runs before ending the batch.
 - Memory-gap live runs use Pi variant `S1` for every arm. The run id and task's pinned
   `doc:` inputs distinguish M0 from M1/F1; live tasks cannot carry extra documents.
   Synthetic fixture tasks omit those docs, or validate only `doc:memory-*` inputs.
