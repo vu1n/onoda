@@ -20,6 +20,7 @@ refuses everything else, including direct content-hash lookups.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from onoda.canonical import digest_of, is_digest
@@ -27,6 +28,7 @@ from onoda.controller import Controller, RunState
 from onoda.errors import ForkError, MissingObjectError, OnodaError, VisibilityError
 from onoda.fixture import PARSERS, POLICIES
 from onoda.records import (
+    ArtifactDescriptor,
     Boundary,
     Checkpoint,
     Evaluation,
@@ -43,6 +45,48 @@ from onoda.store import Store, check_safe_id, record_ref
 
 TREATMENTS = ("inherit-remaining", "fresh-allowance")
 PHASE_ORDER = {"calc": 0, "parse": 1, "decide": 2}
+WHOLE_SESSION_CONFIG_KEYS: tuple[str, ...] = ("spool", "broker_journal", "script")
+WHOLE_SESSION_REF_KEYS: frozenset[str] = frozenset({"spool", "broker_journal"})
+WHOLE_SESSION_LABELS: frozenset[str] = frozenset({"pi-spool", "broker-journal"})
+
+
+def _digest_of_ref(ref: Any) -> str | None:
+    if not isinstance(ref, str):
+        return None
+    cand = ref[9:] if ref.startswith("artifact/") else ref
+    return cand if is_digest(cand) else None
+
+
+def whole_session_artifact_digests(
+    run: Run | None,
+    events: Iterable[Event],
+    descriptor_for: Callable[[str], ArtifactDescriptor | None],
+) -> set[str]:
+    """Digests of whole-session artifacts (spool, broker_journal, script) on a run.
+
+    These artifacts span a run's entire lifetime (including post-cut history), so
+    child visibility views and cut-ancestor bundle exports exclude them.
+    """
+    digests: set[str] = set()
+    if run is not None:
+        for key in WHOLE_SESSION_CONFIG_KEYS:
+            d = _digest_of_ref(run.config.get(key))
+            if d is not None:
+                digests.add(d)
+    for ev in events:
+        for ref_key, ref_val in ev.payload_refs.items():
+            d = _digest_of_ref(ref_val)
+            if d is None:
+                continue
+            if ref_key in WHOLE_SESSION_REF_KEYS:
+                digests.add(d)
+                continue
+            desc = descriptor_for(d)
+            if desc is not None and (WHOLE_SESSION_LABELS & set(desc.labels)):
+                digests.add(d)
+    return digests
+
+
 LEVELS = ("coarse", "fine")
 
 # kind -> (required key, optional keys, run label)
@@ -414,13 +458,28 @@ class RunView:
                 self.cut = dict(cp.ancestry_cut)
                 break
         seeds = [ref for e in own for ref in e.payload_refs.values()]
+        anc_whole_hidden: set[str] = set()
         for anc, seq in self.cut.items():
+            anc_events = [e for e in store.events(anc) if e.seq <= seq]
+            anc_run = store.run_record(anc) if store.has_record("run", anc) else None
+            whole = whole_session_artifact_digests(
+                anc_run,
+                anc_events,
+                lambda d: store.descriptor(d) if store.has_record("artifact", d) else None,
+            )
+            for d in whole:
+                anc_whole_hidden |= {d, record_ref("artifact", d)}
             seeds += [
-                ref for e in store.events(anc) if e.seq <= seq for ref in e.payload_refs.values()
+                ref
+                for e in anc_events
+                for ref in e.payload_refs.values()
+                if ref not in anc_whole_hidden
             ]
-        # Seeding from the parent checkpoint reaches outputs the fork invalidated;
-        # those stay hidden unless this run re-derived the same bytes itself.
-        self.refs = self._closure(seeds) - (self._invalidated_refs() - self._own_outputs(own))
+        # Seeding from the parent checkpoint reaches outputs the fork invalidated; those stay
+        # hidden unless this run re-derived the same bytes itself. Ancestor whole-session traces
+        # span post-cut history and remain unconditionally hidden from child RunViews.
+        hidden = (self._invalidated_refs() - self._own_outputs(own)) | anc_whole_hidden
+        self.refs = self._closure(seeds) - hidden
 
     def _invalidated_refs(self) -> set[str]:
         hidden: set[str] = set()

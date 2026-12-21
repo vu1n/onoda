@@ -29,6 +29,12 @@ from onoda.adapters.pi.vte import (
 from onoda.adapters.pi.vte_contract import VTE_CLAIM_SCHEMA, ClaimedVte, VteClaim
 from onoda.canonical import digest_of, is_digest
 from onoda.errors import CapabilityError, ForkError, IntegrityError, OnodaError
+from onoda.forks import (
+    WHOLE_SESSION_CONFIG_KEYS,
+    WHOLE_SESSION_LABELS,
+    WHOLE_SESSION_REF_KEYS,
+    whole_session_artifact_digests,
+)
 from onoda.records import (
     Checkpoint,
     Evaluation,
@@ -55,9 +61,6 @@ from onoda.store import Store, check_safe_id, record_ref
 REANALYSIS_EVALUATOR = "vte-claims-reanalysis"
 REANALYSIS_REVISIONS = ("3-strict-character", "4-unique-job")
 LINE_REF_SCHEMA = "onoda.vte-line-references/1"
-_WHOLE_SESSION_CONFIG_KEYS = ("spool", "broker_journal", "script")
-_WHOLE_SESSION_REF_KEYS = frozenset({"spool", "broker_journal"})
-_WHOLE_SESSION_LABELS = frozenset({"pi-spool", "broker-journal"})
 
 # Explicit five-way taxonomy: regrading is never counted as a new scientific run.
 OPERATION_TAXONOMY: dict[str, dict[str, Any]] = {
@@ -835,54 +838,56 @@ def record_synthetic_vte_run(
     }
 
 
-def _check_no_whole_session_artifacts(
-    store: Store, run_id: str, cut_seq: int, *, visible: Mapping[str, str] | None = None
+def _check_visible_excludes_whole_session(
+    store: Store,
+    run_id: str,
+    visible: Mapping[str, str],
+    *,
+    ancestry_cut: Mapping[str, int] | None = None,
 ) -> None:
-    """Refuse parents/ancestors that attach whole-session artifacts before the fork cut.
+    """Refuse checkpoints whose `visible` map directly embeds a whole-session artifact.
 
-    Ingested Pi runs place the full session spool in `run.created` and whole-run `spool`/
-    `broker_journal` digests in `Run.config`; `RunView` and `export_bundle` walk both across
-    the visibility cut. Fail closed until cut-aware exclusion is implemented.
+    Ancestor `Run.config` and pre-cut `run.created` whole-session references (`spool`,
+    `broker_journal`, `script`) are excluded cut-aware by `RunView` and `export_bundle`,
+    so ingested Pi runs can be forked safely; a checkpoint that places one in `visible`
+    would copy it directly into the child's own visible state and must still be refused.
     """
-    run = store.run_record(run_id)
-    for key in _WHOLE_SESSION_CONFIG_KEYS:
-        if run.config.get(key) is not None:
-            raise ForkError(
-                f"cannot fork {run_id}: run.config carries whole-session artifact {key!r}, "
-                "which would bypass visibility_cut in bundle export"
-            )
-    for ev in store.events(run_id):
-        if ev.seq > cut_seq:
-            continue
-        for ref_key, ref_val in ev.payload_refs.items():
-            if ref_key in _WHOLE_SESSION_REF_KEYS:
-                raise ForkError(
-                    f"cannot fork {run_id}: pre-cut event seq {ev.seq} references "
-                    f"whole-session artifact {ref_key!r}, which would bypass visibility_cut"
-                )
-            digest = ref_val[9:] if ref_val.startswith("artifact/") else ref_val
-            if is_digest(digest) and store.has_record("artifact", digest):
-                desc = store.descriptor(digest)
-                if _WHOLE_SESSION_LABELS & set(desc.labels):
-                    raise ForkError(
-                        f"cannot fork {run_id}: pre-cut event seq {ev.seq} references "
-                        f"whole-session artifact {digest} ({sorted(desc.labels)})"
-                    )
-    for vis_key, vis_val in (visible or {}).items():
-        if vis_key in _WHOLE_SESSION_REF_KEYS:
+    forbidden_keys = WHOLE_SESSION_REF_KEYS | set(WHOLE_SESSION_CONFIG_KEYS)
+    desc_for = lambda d: store.descriptor(d) if store.has_record("artifact", d) else None  # noqa: E731
+    known_whole: set[str] = set()
+    known_whole |= whole_session_artifact_digests(
+        store.run_record(run_id) if store.has_record("run", run_id) else None,
+        store.events(run_id),
+        desc_for,
+    )
+    for anc_id in ancestry_cut or ():
+        known_whole |= whole_session_artifact_digests(
+            store.run_record(anc_id) if store.has_record("run", anc_id) else None,
+            store.events(anc_id),
+            desc_for,
+        )
+
+    for vis_key, vis_val in visible.items():
+        if vis_key in forbidden_keys:
             raise ForkError(
                 f"cannot fork {run_id}: checkpoint visible map carries whole-session {vis_key!r}"
             )
         digest = (
             vis_val[9:] if isinstance(vis_val, str) and vis_val.startswith("artifact/") else vis_val
         )
-        if isinstance(digest, str) and is_digest(digest) and store.has_record("artifact", digest):
-            desc = store.descriptor(digest)
-            if _WHOLE_SESSION_LABELS & set(desc.labels):
+        if isinstance(digest, str) and is_digest(digest):
+            if digest in known_whole:
                 raise ForkError(
-                    f"cannot fork {run_id}: checkpoint visible map carries whole-session "
-                    f"artifact {digest} ({sorted(desc.labels)})"
+                    f"cannot fork {run_id}: checkpoint visible map carries ancestor "
+                    f"whole-session artifact {digest}"
                 )
+            if store.has_record("artifact", digest):
+                desc = store.descriptor(digest)
+                if WHOLE_SESSION_LABELS & set(desc.labels):
+                    raise ForkError(
+                        f"cannot fork {run_id}: checkpoint visible map carries whole-session "
+                        f"artifact {digest} ({sorted(desc.labels)})"
+                    )
 
 
 # fork before the disputed decision; invalidate downstream artifacts while keeping parent readable
@@ -959,11 +964,11 @@ def fork_vte_run(
                 f"checkpoint {checkpoint_digest} ancestry_cut disagrees with parent ForkDeclaration"
             )
 
-    # Refuse parents/ancestors carrying whole-session artifacts (spool/broker_journal/script)
-    # that RunView or export_bundle would carry past the visibility cut.
-    _check_no_whole_session_artifacts(store, parent_run_id, cp_seq, visible=cp.visible)
-    for anc_id, anc_seq in cp.ancestry_cut.items():
-        _check_no_whole_session_artifacts(store, anc_id, anc_seq)
+    # Refuse checkpoints whose visible map embeds a whole-session artifact directly
+    # (ancestor Run.config / pre-cut run.created refs are excluded by RunView and export_bundle).
+    _check_visible_excludes_whole_session(
+        store, parent_run_id, cp.visible, ancestry_cut=cp.ancestry_cut
+    )
 
     # Collect pre-cut committed invocation ids so carried frontier entries are journal-verified,
     # and refuse checkpoints at or after an existing pi.claim decision.
@@ -1055,9 +1060,9 @@ def fork_vte_run(
         or any_stand_in_job
     )
     child_policy = intervention.get("to_policy", "forked-decision")
-    # Whole-session artifacts were rejected above; drop fork metadata and isolate mode/variant.
+    # Drop whole-session and stale fork keys from child config and isolate mode/variant.
     stripped_config = {
-        k: v for k, v in parent.config.items() if k not in (*_WHOLE_SESSION_CONFIG_KEYS, "fork")
+        k: v for k, v in parent.config.items() if k not in (*WHOLE_SESSION_CONFIG_KEYS, "fork")
     }
     base_variant = str(parent.config.get("variant", "S1"))
     audit_variant = (

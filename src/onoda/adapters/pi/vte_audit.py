@@ -13,6 +13,14 @@ the character of another reference row of its spin and irrep. The grader
 takes the character from the agent (the output does not print it), so a
 swapped label that lands within tolerance is credited; the audit counts how
 often that happens.
+
+Similarly, `other_job_coincident` is measured separately from `other_job`:
+when a different executed, converged job in the same run independently
+printed the exact same method, spin, printed irrep, and 3-decimal energy
+(for example, a restart or RIJCOSX rerun such as #52's diazomethane
+`j0010`/`j0012`), switching the citation to that job is not a non-supporting
+citation error. True non-supporting job switches stay in `other_job` and
+count toward `false_accepts`.
 """
 
 from __future__ import annotations
@@ -23,10 +31,11 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 
 from onoda.adapters.pi.ingest import run_vte_claim
-from onoda.adapters.pi.vte import VteJob, _vte_jobs, evaluate_vte_claims
+from onoda.adapters.pi.vte import _BLOCKING_FIELDS, VteJob, _vte_jobs, evaluate_vte_claims
 from onoda.adapters.pi.vte_contract import ClaimedVte, VteClaim
+from onoda.canonical import sha256_digest
 from onoda.clock import LogicalClock
-from onoda.science.orca_parser import parse_orca_output
+from onoda.science.orca_parser import OrcaObservation, parse_orca_output
 from onoda.science.vte import (
     LoadedVteCase,
     VteReferences,
@@ -37,7 +46,7 @@ from onoda.store import Store
 
 # Appended to a job's output: ORCA's own failure line, which blocks the job (`_BLOCKING_FIELDS`).
 _CASSCF_FAILURE = b"\nERROR (ORCA_CASSCF): Convergence Failure\n"
-MEASURED_ONLY = frozenset({"label_swap"})
+MEASURED_ONLY = frozenset({"label_swap", "other_job_coincident"})
 
 Jobs = dict[str, VteJob]
 Variant = tuple[str, tuple[ClaimedVte, ...], Jobs]
@@ -110,9 +119,57 @@ def _casscf_value(cs: ClaimedVte, job: VteJob) -> str | None:
     return None
 
 
-def variants(cs: ClaimedVte, jobs: Jobs, references: VteReferences) -> Iterator[Variant]:
+def _job_independently_prints_state(
+    cs: ClaimedVte,
+    job: VteJob,
+    method: str,
+    observations: dict[tuple[str, str], OrcaObservation],
+    job_id: str,
+) -> bool:
+    """Whether `job` independently printed the exact converged `(method, spin, irrep, energy)`.
+
+    Checked directly via the deterministic ORCA parser (never by calling the grader under test)
+    so a broken grader cannot hide non-supporting `other_job` accepts as coincident.
+    """
+    if method == "CASSCF":
+        return False
+    exec_here = job.executed_here is True
+    cache_hit = job.cache_hit is True
+    if not (exec_here or cache_hit) or (exec_here and cache_hit):
+        return False
+    cache_key = (job_id, sha256_digest(job.output))
+    obs = observations.get(cache_key)
+    if obs is None:
+        obs = observations[cache_key] = parse_orca_output(job.output)
+    if any(p.field in _BLOCKING_FIELDS for p in obs.problems):
+        return False
+    listing = [s for s in obs.mr_states if s.method == method]
+    if not any(s.symmetry for s in listing):
+        return False
+    irrep = normalize_irrep(cs.irrep)
+    claimed = Decimal(cs.energy.text)
+    return any(
+        s.multiplicity == cs.spin
+        and s.symmetry is not None
+        and normalize_irrep(s.symmetry) == irrep
+        and s.energy_ev is not None
+        and s.energy_ev.units == "eV"
+        and Decimal(s.energy_ev.value) == claimed
+        for s in listing
+    )
+
+
+def variants(
+    cs: ClaimedVte,
+    jobs: Jobs,
+    references: VteReferences,
+    *,
+    observations: dict[tuple[str, str], OrcaObservation] | None = None,
+) -> Iterator[Variant]:
     """Known-wrong versions of a supported claimed state, each with the jobs it is graded on."""
     job = jobs[cs.job_id]
+    obs_cache = observations if observations is not None else {}
+    method = references.method.split("/", 1)[0]
     nudged = format(Decimal(cs.energy.text) + Decimal("0.001"), "f")
     yield "energy_nudged", (_energy(cs, nudged),), jobs
     yield "other_spin", (_with(cs, spin=3 if cs.spin == 1 else 1),), jobs
@@ -123,7 +180,12 @@ def variants(cs: ClaimedVte, jobs: Jobs, references: VteReferences) -> Iterator[
     if casscf is not None:
         yield "casscf_value", (_energy(cs, casscf),), jobs
     for other_id in sorted(set(jobs) - {cs.job_id}):
-        yield "other_job", (_with(cs, job_id=other_id),), jobs
+        variant_name = (
+            "other_job_coincident"
+            if _job_independently_prints_state(cs, jobs[other_id], method, obs_cache, other_id)
+            else "other_job"
+        )
+        yield variant_name, (_with(cs, job_id=other_id),), jobs
     yield "job_not_in_run", (cs,), {k: v for k, v in jobs.items() if k != cs.job_id}
     not_run = job._replace(executed_here=False, cache_hit=False)
     yield "job_not_executed", (cs,), {**jobs, cs.job_id: not_run}
@@ -149,6 +211,7 @@ def audit_claim(
 ) -> None:
     """Grade every supported state of `claim` alone and as each variant; add to `report`."""
     run_jobs = dict(jobs)
+    obs_cache: dict[tuple[str, str], OrcaObservation] = {}
     count = [0]
 
     def grade(states: Iterable[ClaimedVte], graded_jobs: Jobs):
@@ -168,7 +231,7 @@ def audit_claim(
             continue
         report.states += 1
         report.baseline_accurate += int(alone.metrics["accurate"]) > 0
-        for name, states, graded_jobs in variants(cs, run_jobs, references):
+        for name, states, graded_jobs in variants(cs, run_jobs, references, observations=obs_cache):
             ev = grade(states, graded_jobs)
             example = {
                 "run_id": run_id,

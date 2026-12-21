@@ -19,6 +19,7 @@ entry:
   - "src/onoda/adapters/pi/vte_audit.py"
   - "src/onoda/adapters/pi/vte_review.py:reanalyze_vte_run"
   - "src/onoda/huddles.py:build_review_packet"
+  - "src/onoda/huddles.py:build_wade_outcomes_export"
 tests:
   - "tests/test_pi_vte_grading.py"
   - "tests/test_pi_vte_end_to_end.py"
@@ -64,5 +65,7 @@ end-to-end test assembles these inputs offline; the experiment runner is the liv
   historical draft status and owner rationale are retained in [tolerance context](../decisions/vte-energy-tolerance.md).
 - Process metrics are descriptive, not promotion gates. One run cannot measure stability;
   older evaluations without accuracy make relevant aggregates unresolved.
-- `label_swap` is measured by the mutation audit, not asserted to fail universally. Coverage
-  alone is not accuracy, and equal accurate counts can hide different states.
+- `label_swap` and `other_job_coincident` (another converged, symmetry-printed job in the same
+  run that independently printed the exact claimed state) are measured separately by the
+  mutation audit, not counted as non-supporting `other_job` false accepts. Coverage alone is
+  not accuracy, and equal accurate counts can hide different states.
