@@ -25,7 +25,7 @@ import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
@@ -698,7 +698,7 @@ def _check_huddles_id(value: str, label: str) -> str:
 
 
 def _check_non_empty_str(value: Any, label: str) -> str:
-    if not isinstance(value, str) or not value or "\n" in value or "\r" in value:
+    if not isinstance(value, str) or not value.strip() or "\n" in value or "\r" in value:
         raise IntegrityError(f"{label} must be a non-empty single-line string")
     return value
 
@@ -715,6 +715,9 @@ def _check_bool(value: Any, label: str) -> bool:
     return value
 
 
+_MAX_USD = Decimal(_MAX_SAFE_INT) / Decimal(MICRODOLLARS_PER_USD)
+
+
 def usd_to_microdollars(value: str | Decimal | int | None) -> int | None:
     """Convert an exact USD decimal string to non-negative IEEE-754 safe integer microdollars."""
     if value is None:
@@ -729,10 +732,15 @@ def usd_to_microdollars(value: str | Decimal | int | None) -> int | None:
         raise IntegrityError(f"non-finite USD spend {value!r}")
     if dec < 0:
         raise IntegrityError(f"negative USD spend {value!r}")
-    scaled = dec * MICRODOLLARS_PER_USD
-    if scaled != int(scaled):
-        raise IntegrityError(f"USD spend {value!r} has sub-microdollar precision")
-    micro = int(scaled)
+    if dec > _MAX_USD:
+        raise IntegrityError(f"USD spend {value!r} exceeds IEEE-754 safe integer range")
+    prec = max(28, len(dec.as_tuple().digits) + 12)
+    with localcontext() as ctx:
+        ctx.prec = prec
+        scaled = dec * MICRODOLLARS_PER_USD
+        if scaled != int(scaled):
+            raise IntegrityError(f"USD spend {value!r} has sub-microdollar precision")
+        micro = int(scaled)
     if micro > _MAX_SAFE_INT:
         raise IntegrityError(f"USD spend {value!r} exceeds IEEE-754 safe integer range")
     return micro
@@ -745,6 +753,9 @@ def _validate_packet_decisions(
 ) -> None:
     if not isinstance(packet, dict) or packet.get("schema") != HUDDLES_PACKET_SCHEMA:
         raise IntegrityError("invalid Huddles review packet schema")
+    for key in ("run_id", "evaluator_revision", "gate"):
+        if not isinstance(packet.get(key), str) or not packet[key].strip():
+            raise IntegrityError(f"packet missing valid {key!r}")
     expected_dedupe = packet_dedupe(packet["run_id"], packet["evaluator_revision"], packet["gate"])
     if packet.get("dedupe") != expected_dedupe:
         raise IntegrityError("packet dedupe identity is inconsistent with run/evaluator/gate")
@@ -899,7 +910,10 @@ def wade_outcome_from_packet(
     followup_status: OutcomeFollowupStatus = (
         "pending" if independently_accepted else "not_applicable"
     )
-    spend = usd_to_microdollars(packet.get("costs", {}).get("agent_cost_usd"))
+    costs = packet.get("costs")
+    if costs is not None and not isinstance(costs, dict):
+        raise IntegrityError("packet costs must be a mapping")
+    spend = usd_to_microdollars((costs or {}).get("agent_cost_usd"))
     if cost_basis == "unpriced" or spend is None:
         billed, estimated, priced, unpriced = 0, 0, 0, 1
     elif cost_basis == "billed":
@@ -957,7 +971,7 @@ def _ratio(num: int, den: int) -> int | float:
 
 def _wade_row_json_schema() -> dict[str, Any]:
     non_empty_str = {"type": "string", "minLength": 1}
-    non_neg_int = {"type": "integer", "minimum": 0}
+    non_neg_int = {"type": "integer", "minimum": 0, "maximum": _MAX_SAFE_INT}
     instant = {
         "type": "string",
         "pattern": r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$",
@@ -1121,9 +1135,15 @@ def build_wade_outcomes_export(
         if turn_attempt_count > attempt_count:
             raise IntegrityError("turn_attempt_count cannot exceed attempt_count")
         known_spend = _check_non_neg_int(billed_micro + estimated_micro, "known_spend_microdollars")
+        if not isinstance(item.model_paths, (list, tuple)):
+            raise IntegrityError("model_paths must be a list or tuple of paths")
         for path in item.model_paths:
+            if not isinstance(path, (list, tuple)):
+                raise IntegrityError("each model_paths entry must be a list or tuple of strings")
             for step in path:
                 _check_non_empty_str(step, "model_paths[]")
+        if not isinstance(item.defect_keys, (list, tuple)):
+            raise IntegrityError("defect_keys must be a list or tuple of strings")
         for dk in item.defect_keys:
             _check_non_empty_str(dk, "defect_keys[]")
 
@@ -1179,11 +1199,15 @@ def build_wade_outcomes_export(
         {(r["room_id"], r["assignment_id"]) for r in rows if r["linkage"] == "linked"}
     )
     unlinked_assignments = total_assignments - linked_assignments
-    total_attempts = sum(r["attempt_count"] for r in rows)
-    priced_attempts = sum(r["priced_attempts"] for r in rows)
-    unpriced_attempts = sum(r["unpriced_attempts"] for r in rows)
-    wakes_without_turn = sum(r["wakes_without_turn"] for r in rows)
-    turn_attempts = sum(r["turn_attempt_count"] for r in rows)
+    total_attempts = _check_non_neg_int(sum(r["attempt_count"] for r in rows), "total_attempts")
+    priced_attempts = _check_non_neg_int(sum(r["priced_attempts"] for r in rows), "priced_attempts")
+    unpriced_attempts = _check_non_neg_int(
+        sum(r["unpriced_attempts"] for r in rows), "unpriced_attempts"
+    )
+    wakes_without_turn = _check_non_neg_int(
+        sum(r["wakes_without_turn"] for r in rows), "wakes_without_turn"
+    )
+    turn_attempts = _check_non_neg_int(sum(r["turn_attempt_count"] for r in rows), "turn_attempts")
     billed_total = _check_non_neg_int(
         sum(r["billed_microdollars"] for r in rows), "billed_turn_spend_microdollars"
     )

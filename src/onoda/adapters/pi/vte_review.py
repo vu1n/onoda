@@ -857,8 +857,6 @@ def _check_visible_excludes_whole_session(
     desc_for = lambda d: store.descriptor(d) if store.has_record("artifact", d) else None  # noqa: E731
     known_whole: set[str] = set()
     parent_events = store.events(run_id)
-    if cp_seq is not None:
-        parent_events = [e for e in parent_events if e.seq <= cp_seq]
     known_whole |= whole_session_artifact_digests(
         store.run_record(run_id) if store.has_record("run", run_id) else None,
         parent_events,

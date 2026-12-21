@@ -358,15 +358,8 @@ def _closure(view: _View, run_ids: Iterable[str], extra_roots: Iterable[str] = (
 _ANCESTOR_WHOLE_SESSION_REASON = "ancestor-post-cut-whole-session"
 
 
-def _cut_excluded_whole_session_digests(view: _View, closure: _Closure) -> set[str]:
-    """Whole-session artifact digests belonging solely to cut ancestors (not required inputs).
-
-    An ancestor's `spool`, `broker_journal`, or `script` spans post-cut history; excluding its
-    bytes from a child's portable bundle preserves the visibility cut without breaking child
-    inspection or replay. Never exempts any digest required by a task input, step input,
-    invocation receipt, checkpoint visible map, or evaluation output, so a tampered bundle
-    cannot forge whole-session status to hide missing execution artifacts.
-    """
+def _ancestor_whole_session_digests(view: _View, closure: _Closure) -> set[str]:
+    """Every whole-session artifact digest declared on cut ancestors (`cut is not None`)."""
 
     def _desc(digest: str) -> ArtifactDescriptor | None:
         rec = view.record("artifact", digest)
@@ -379,10 +372,20 @@ def _cut_excluded_whole_session_digests(view: _View, closure: _Closure) -> set[s
         rec = view.record("run", run_id)
         run_rec = rec if isinstance(rec, Run) else None
         anc_whole |= whole_session_artifact_digests(run_rec, closure.events.get(run_id, ()), _desc)
+    return anc_whole
+
+
+def _cut_excluded_whole_session_digests(view: _View, closure: _Closure) -> set[str]:
+    """Cut-ancestor whole-session digests that are safe to omit without breaking child replay.
+
+    Excludes any digest required by a structured record (task/step/receipt/checkpoint/evaluation)
+    or by a requested root's own journal `payload_refs`, so a tampered bundle cannot mask a
+    missing root or pre-cut artifact by pointing `parent.config['script']` at it.
+    """
+    anc_whole = _ancestor_whole_session_digests(view, closure)
     if not anc_whole:
         return set()
 
-    # Any digest referenced as a structured input/output/visible artifact is never cut-excluded.
     required_digests: set[str] = set()
 
     def _add_digest(val: Any) -> None:
@@ -391,6 +394,11 @@ def _cut_excluded_whole_session_digests(view: _View, closure: _Closure) -> set[s
             if is_digest(cand):
                 required_digests.add(cand)
 
+    for run_id, cut in closure.cuts.items():
+        if cut is None:
+            for ev in closure.events.get(run_id, ()):
+                for v in ev.payload_refs.values():
+                    _add_digest(v)
     for rec in closure.records.values():
         if isinstance(rec, InvocationReceipt):
             for v in (*rec.inputs.values(), *rec.outputs.values()):
@@ -1182,8 +1190,9 @@ def import_bundle(
     view = _BundleView(records, objects, journals)
     evaluations = [record_ref("evaluation", rid) for (k, rid) in records if k == "evaluation"]
     closure = _closure(view, manifest["roots"], evaluations)
+    anc_whole = _ancestor_whole_session_digests(view, closure)
     cut_excluded = _cut_excluded_whole_session_digests(view, closure)
-    leaked_whole = sorted(cut_excluded & objects)
+    leaked_whole = sorted(anc_whole & objects)
     if leaked_whole:
         raise VisibilityError(
             f"bundle includes ancestor whole-session artifact(s) past cut: {leaked_whole}"

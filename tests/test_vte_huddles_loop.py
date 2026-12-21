@@ -1129,6 +1129,54 @@ def test_fork_refuses_fault_plan_and_never_forges_unexecuted_cache_hit(tmp_path)
             ),
         )
 
+    # Deleting a root event-only artifact (e.g., pi.claim) and pointing parent.config['script']
+    # at it cannot be masked as 'ancestor-post-cut-whole-session'.
+    ev_only_bundle = tmp_path / "pi-ev-only-masked.bundle"
+    shutil.copytree(pi_bundle, ev_only_bundle)
+    child_ev_path = ev_only_bundle / "events" / "pi-live-audit-fork.jsonl"
+    claim_ev = next(
+        json.loads(line)
+        for line in child_ev_path.read_bytes().splitlines()
+        if json.loads(line)["type"] == "pi.claim"
+    )
+    claim_digest = claim_ev["payload_refs"]["claim"]
+    (ev_only_bundle / f"objects/sha256/{claim_digest[7:9]}/{claim_digest[9:]}").unlink()
+    eo_parent_p = ev_only_bundle / "records" / "run" / "pi-live-parent.json"
+    eo_parent = json.loads(eo_parent_p.read_bytes())
+    eo_parent["config"]["script"] = claim_digest
+    eo_parent_p.write_bytes(canonical_bytes(eo_parent))
+    eo_om_p = ev_only_bundle / "provenance" / "omissions.json"
+    eo_om = json.loads(eo_om_p.read_bytes())
+    eo_om.append(
+        {
+            "digest": claim_digest,
+            "reason": "ancestor-post-cut-whole-session",
+            "acquisition": "excluded-by-visibility-cut",
+            "affected_capabilities": [],
+        }
+    )
+    eo_om_p.write_bytes(canonical_bytes(eo_om))
+    eo_files = {
+        p.relative_to(ev_only_bundle).as_posix(): p.read_bytes()
+        for p in sorted(ev_only_bundle.rglob("*"))
+        if p.is_file()
+    }
+    eo_manifest = json.loads(eo_files["manifest.json"])
+    eo_manifest["inventory"] = [
+        {"path": p, "size": len(eo_files[p]), "digest": sha256_digest(eo_files[p])}
+        for p in sorted(eo_files)
+        if p != "manifest.json"
+    ]
+    (ev_only_bundle / "manifest.json").write_bytes(canonical_bytes(eo_manifest))
+    with pytest.raises(ImportRejected, match="not a cut-ancestor whole-session"):
+        import_bundle(
+            ev_only_bundle,
+            Store(tmp_path / "pi-eo-a", clock=LogicalClock()),
+            evaluator_store=Store(
+                tmp_path / "pi-eo-e", clock=LogicalClock(), allowed_visibility=("evaluator",)
+            ),
+        )
+
 
 # ------------------------------------------------ Item 4: Huddles mock, crash dedup, gate
 
@@ -1757,7 +1805,18 @@ def test_thread_02_shared_mapping_and_wade_outcomes_export(tmp_path):
     assert usd_to_microdollars("0.40") == 400_000
     assert usd_to_microdollars("0.00") == 0
     assert usd_to_microdollars(None) is None
-    for bad_usd in (0.40, True, "-0.01", "NaN", "sNaN", "Infinity", "-Infinity", "1e15"):
+    for bad_usd in (
+        0.40,
+        True,
+        "-0.01",
+        "NaN",
+        "sNaN",
+        "Infinity",
+        "-Infinity",
+        "1e15",
+        "1e100000000",
+        "1.00000000000000000000000000001",
+    ):
         with pytest.raises(IntegrityError):
             usd_to_microdollars(bad_usd)  # type: ignore[arg-type]
 
@@ -1946,6 +2005,35 @@ def test_thread_02_shared_mapping_and_wade_outcomes_export(tmp_path):
     with pytest.raises(IntegrityError):
         build_wade_outcomes_export(
             [row_unpriced, bad_neg],
+            snapshot_at=event_time,
+            as_of=event_time,
+            since=event_time,
+        )
+    # Whitespace-only strings and bare string sequences are rejected.
+    with pytest.raises(IntegrityError, match="room"):
+        build_shared_outcome_mapping(
+            packet=stored,
+            room="   ",
+            policy_revision="audit-fix-v1",
+            event_time=event_time,
+            reviewer_decision=accepted,
+            gate_decision=gate_dec,
+        )
+    with pytest.raises(IntegrityError, match="model_paths"):
+        build_wade_outcomes_export(
+            [
+                WadeOutcomeInput(
+                    objective_id="obj-str",
+                    assignment_id="asgn-str",
+                    room_id="questdb-audit-dryrun",
+                    arm_id="S1",
+                    route="onoda:offline",
+                    policy_revision="audit-fix-v1",
+                    assigned_at=event_time,
+                    priced_attempts=1,
+                    model_paths=("bare-str",),  # type: ignore[arg-type]
+                )
+            ],
             snapshot_at=event_time,
             as_of=event_time,
             since=event_time,
