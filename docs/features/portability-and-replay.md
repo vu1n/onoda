@@ -17,6 +17,7 @@ tests:
   - "tests/test_decisions.py"
   - "tests/test_evaluation.py"
   - "tests/test_end_to_end.py"
+  - "tests/test_vte_huddles_loop.py"
 ---
 
 # Portable bundles and exact offline replay

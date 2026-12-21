@@ -46,7 +46,7 @@ per arm (A63).
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from decimal import ROUND_HALF_EVEN, Decimal
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -295,7 +295,38 @@ def _candidates(
     return (picked, None) if len(picked) == 1 else ([], "character")
 
 
-def evaluate_vte_claims(
+def _default_pick_identity(
+    tag: str,
+    cs: ClaimedVte,
+    rows: tuple[VteReferenceRow, ...],
+    run_jobs: Mapping[str, VteJob],
+    method: str,
+    synthetic: bool,
+    observations: dict[str, OrcaObservation],
+    metrics: dict[str, str],
+) -> tuple[list[VteReferenceRow], str | None]:
+    picked, why = _candidates(cs, rows)
+    if metrics.get(f"{tag}.irrep_printed") != "true":
+        return [], "irrep_not_printed"
+    return picked, why
+
+
+IdentityPicker = Callable[
+    [
+        str,
+        ClaimedVte,
+        tuple[VteReferenceRow, ...],
+        Mapping[str, VteJob],
+        str,
+        bool,
+        dict[str, OrcaObservation],
+        dict[str, str],
+    ],
+    tuple[list[VteReferenceRow], str | None],
+]
+
+
+def _grade_vte_claims_with(
     evaluator_store: Store,
     *,
     run_id: str,
@@ -305,16 +336,11 @@ def evaluate_vte_claims(
     jobs: Mapping[str, VteJob | tuple[bytes, bool, bool]],
     claim_ref: str | None = None,
     synthetic: bool = False,
+    evaluator: str = VTE_EVALUATOR,
+    evaluator_version: str = VTE_EVALUATOR_VERSION,
+    pick_identity: IdentityPicker = _default_pick_identity,
+    extra_metrics: Mapping[str, str] | None = None,
 ) -> Evaluation:
-    """Grade `claim` against the run's own job outputs and `references`; see the module doc.
-
-    `jobs` maps every broker job id of the run to (output bytes,
-    executed_here, cache_hit[, synthetic]) from the run record. `claim=None`
-    (no `report_vtes`) leaves every reference row `missing`. `synthetic` marks
-    scripted runs whose outputs are synthetic text; any synthetic job (a
-    stand-in's bytes, executed or served from the cache) makes it true too. Writes one new
-    `Evaluation` to `evaluator_store`, which must refuse agent-visible objects.
-    """
     if "agent" in evaluator_store.allowed_visibility:
         raise CapabilityError("evaluator store must not accept agent-visible artifacts")
     m = case.manifest
@@ -355,9 +381,9 @@ def evaluate_vte_claims(
     # Identity: a row is identified only by exactly one supported claim.
     landed: dict[str, list[str]] = {}
     for tag, cs in supported:
-        picked, why = _candidates(cs, rows)
-        if metrics.get(f"{tag}.irrep_printed") != "true":
-            picked, why = [], "irrep_not_printed"
+        picked, why = pick_identity(
+            tag, cs, rows, run_jobs, method, synthetic, observations, metrics
+        )
         if why is not None:
             assignments[f"{tag}.identity"] = "unidentified"
             metrics[f"{tag}.identity_reason"] = why
@@ -416,18 +442,21 @@ def evaluate_vte_claims(
     metrics["parser"] = PARSER_ID
     metrics["reference.method"] = references.method
     metrics["synthetic"] = "true" if synthetic else "false"
+    if extra_metrics:
+        overlap = sorted(set(metrics) & set(extra_metrics))
+        if overlap:
+            raise IntegrityError(f"extra_metrics collides with grader metrics: {overlap}")
+        metrics.update(extra_metrics)
 
     output_refs = {f"job.{j}": sha256_digest(job.output) for j, job in sorted(run_jobs.items())}
     if claim_ref is not None:
         output_refs["claim"] = claim_ref
 
     evaluation = Evaluation.new(
-        evaluation_id=_next_evaluation_id(
-            evaluator_store, run_id, VTE_EVALUATOR, VTE_EVALUATOR_VERSION
-        ),
+        evaluation_id=_next_evaluation_id(evaluator_store, run_id, evaluator, evaluator_version),
         run_id=run_id,
-        evaluator=VTE_EVALUATOR,
-        evaluator_version=VTE_EVALUATOR_VERSION,
+        evaluator=evaluator,
+        evaluator_version=evaluator_version,
         output_refs=output_refs,
         reference_version=f"{m.references.sha256}:{PARSER_ID}",
         assignments=assignments,
@@ -438,6 +467,38 @@ def evaluate_vte_claims(
     )
     evaluator_store.put_record(evaluation)
     return evaluation
+
+
+def evaluate_vte_claims(
+    evaluator_store: Store,
+    *,
+    run_id: str,
+    case: LoadedVteCase,
+    references: VteReferences,
+    claim: VteClaim | None,
+    jobs: Mapping[str, VteJob | tuple[bytes, bool, bool]],
+    claim_ref: str | None = None,
+    synthetic: bool = False,
+) -> Evaluation:
+    """Grade `claim` against the run's own job outputs and `references`; see the module doc.
+
+    `jobs` maps every broker job id of the run to (output bytes,
+    executed_here, cache_hit[, synthetic]) from the run record. `claim=None`
+    (no `report_vtes`) leaves every reference row `missing`. `synthetic` marks
+    scripted runs whose outputs are synthetic text; any synthetic job (a
+    stand-in's bytes, executed or served from the cache) makes it true too. Writes one new
+    `Evaluation` to `evaluator_store`, which must refuse agent-visible objects.
+    """
+    return _grade_vte_claims_with(
+        evaluator_store,
+        run_id=run_id,
+        case=case,
+        references=references,
+        claim=claim,
+        jobs=jobs,
+        claim_ref=claim_ref,
+        synthetic=synthetic,
+    )
 
 
 def _vte_jobs(store: Store, run_id: str) -> dict[str, VteJob]:

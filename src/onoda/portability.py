@@ -142,20 +142,52 @@ def _role(kind: str, key: str) -> str:
     return "other"
 
 
+def _walk_ref_strings(value: Any) -> list[str]:
+    """Every digest or record-ref string anywhere in a JSON structure (no skip keys)."""
+    found: list[str] = []
+
+    def walk(item: Any) -> None:
+        if isinstance(item, dict):
+            for k, v in item.items():
+                if isinstance(k, str) and (is_digest(k) or _RECORD_REF.match(k)):
+                    found.append(k)
+                walk(v)
+        elif isinstance(item, list):
+            for v in item:
+                walk(v)
+        elif isinstance(item, str):
+            if is_digest(item) or _RECORD_REF.match(item):
+                found.append(item)
+
+    walk(value)
+    return found
+
+
 def extract_refs(kind: str, data: dict[str, Any]) -> list[tuple[str, str]]:
     """(ref, role) pairs a record dict points at. Descriptors point at nothing."""
     if kind == "artifact":
         return []
     out: list[tuple[str, str]] = []
 
-    def walk(value: Any, key: str, role: str) -> None:
+    def walk(value: Any, key: str, role: str, path: tuple[str, ...]) -> None:
         if isinstance(value, dict):
             for k, v in value.items():
-                if k not in _SKIP_KEYS:
-                    walk(v, k, role)
+                if k in _SKIP_KEYS:
+                    continue
+                child_path = (*path, k)
+                # External solver binary fingerprint on Run.config.orca is not a stored object.
+                if (
+                    kind == "run"
+                    and child_path == ("config", "orca", "binary_sha256")
+                    and isinstance(v, str)
+                    and is_digest(v)
+                ):
+                    continue
+                walk(v, k, role, child_path)
         elif isinstance(value, list):
+            list_path = (*path, "*")
             for v in value:
-                walk(v, key, role)
+                walk(v, key, role, list_path)
         elif isinstance(value, str):
             ref = _as_ref(kind, key, value)
             if ref is not None:
@@ -163,7 +195,7 @@ def extract_refs(kind: str, data: dict[str, Any]) -> list[tuple[str, str]]:
 
     for key, value in data.items():
         if key not in _SKIP_KEYS:
-            walk(value, key, _role(kind, key))
+            walk(value, key, _role(kind, key), (key,))
     return out
 
 
@@ -998,7 +1030,11 @@ def _parse_omissions(files: dict[str, bytes]) -> dict[str, dict[str, Any]]:
         raise ImportRejected("provenance/omissions.json is not a list")
     out: dict[str, dict[str, Any]] = {}
     for e in entries:
-        if not isinstance(e, dict) or not isinstance(e.get("digest"), str):
+        if (
+            not isinstance(e, dict)
+            or not isinstance(e.get("digest"), str)
+            or not is_digest(e["digest"])
+        ):
             raise ImportRejected("malformed omission entry")
         out[e["digest"]] = e
     return out
@@ -1023,11 +1059,33 @@ def import_bundle(
     bundle: str | os.PathLike[str],
     store: Store,
     *,
+    evaluator_store: Store | None = None,
     max_files: int = 100_000,
     max_bytes: int = 1 << 30,
     max_expansion_ratio: int = 100,
 ) -> ImportReport:
-    """Validate a bundle completely, then copy its data into `store`. Data-only."""
+    """Validate a bundle completely, then copy its data into `store`. Data-only.
+
+    When `evaluator_store` is provided, evaluator-only artifacts and `Evaluation`
+    records route there instead of `store`, keeping `store` strictly agent-visible.
+    """
+    if evaluator_store is not None:
+        if (
+            "agent" in evaluator_store.allowed_visibility
+            or "evaluator" not in evaluator_store.allowed_visibility
+        ):
+            raise VisibilityError("evaluator_store must accept evaluator visibility only")
+        if store.root.resolve() == evaluator_store.root.resolve():
+            raise VisibilityError("store and evaluator_store must be distinct directories")
+
+    def _target(kind: str, rec: Record) -> Store:
+        if evaluator_store is not None and (
+            kind == "evaluation"
+            or (isinstance(rec, ArtifactDescriptor) and rec.visibility == "evaluator")
+        ):
+            return evaluator_store
+        return store
+
     bundle = Path(bundle)
     if bundle.is_dir():
         files = _read_dir(bundle, max_files, max_bytes)
@@ -1077,10 +1135,75 @@ def import_bundle(
                 if not present and ref not in omissions:
                     raise ImportRejected(f"journal {run_id} event {e.seq} references missing {ref}")
     for (kind, _), rec in sorted(records.items()):
-        if isinstance(rec, ArtifactDescriptor) and rec.visibility not in store.allowed_visibility:
+        is_eval_only = kind == "evaluation" or (
+            isinstance(rec, ArtifactDescriptor) and rec.visibility == "evaluator"
+        )
+        if manifest["profile"] != "evaluator" and is_eval_only:
+            raise VisibilityError(
+                f"bundle profile {manifest['profile']!r} must not contain evaluator-only records"
+            )
+        target = _target(kind, rec)
+        if isinstance(rec, ArtifactDescriptor) and rec.visibility not in target.allowed_visibility:
             raise VisibilityError(f"this store does not accept {rec.visibility!r} artifact")
-        if kind == "evaluation" and "evaluator" not in store.allowed_visibility:
+        if kind == "evaluation" and "evaluator" not in target.allowed_visibility:
             raise VisibilityError("evaluation records need an evaluator-authorized store")
+    if evaluator_store is not None:
+        for (kind, record_id), rec in sorted(records.items()):
+            if (
+                kind == "artifact"
+                and isinstance(rec, ArtifactDescriptor)
+                and rec.visibility == "agent"
+                and (
+                    evaluator_store.has_object(record_id)
+                    or evaluator_store.has_record("artifact", record_id)
+                )
+            ):
+                raise VisibilityError(
+                    f"bundle declares visibility='agent' for evaluator-only artifact {record_id}"
+                )
+
+        def _is_eval_ref(ref: str) -> bool:
+            if is_digest(ref):
+                desc = records.get(("artifact", ref))
+                if isinstance(desc, ArtifactDescriptor) and desc.visibility != "agent":
+                    return True
+                return evaluator_store.has_object(ref) or evaluator_store.has_record(
+                    "artifact", ref
+                )
+            rk, rid = _ref_key(ref)
+            if rk == "evaluation":
+                return True
+            if rk == "artifact":
+                rec = records.get((rk, rid))
+                if isinstance(rec, ArtifactDescriptor) and rec.visibility != "agent":
+                    return True
+                return is_digest(rid) and (
+                    evaluator_store.has_object(rid) or evaluator_store.has_record("artifact", rid)
+                )
+            return False
+
+        for run_id, events in journals.items():
+            for e in events:
+                event_refs = set(_walk_ref_strings(e.to_json())) | {
+                    ref for ref, _ in extract_refs("event", e.to_json())
+                }
+                for ref in sorted(event_refs):
+                    if _is_eval_ref(ref):
+                        raise VisibilityError(
+                            f"journal {run_id} event {e.seq} references evaluator-only {ref}"
+                        )
+        for (kind, record_id), rec in sorted(records.items()):
+            if _target(kind, rec) is not store:
+                continue
+            rec_json = rec.to_json()
+            record_refs = set(_walk_ref_strings(rec_json)) | {
+                ref for ref, _ in extract_refs(kind, rec_json)
+            }
+            for ref in sorted(record_refs):
+                if _is_eval_ref(ref):
+                    raise VisibilityError(
+                        f"agent record {kind}/{record_id} references evaluator-only {ref}"
+                    )
     for run_id in journals:
         existing = store._journal_path(run_id)
         if existing.exists():
@@ -1096,10 +1219,26 @@ def import_bundle(
             if not (have.startswith(raw) or completes_prefix):
                 raise ImportRejected(f"journal {run_id} would change or extend the local journal")
 
+    # Pre-check descriptor and record conflicts across all targets before writing anything.
     for digest in sorted(objects):
         desc = records[("artifact", digest)]
         assert isinstance(desc, ArtifactDescriptor)
-        got = store.put_bytes(
+        target = _target("artifact", desc)
+        if target.has_record("artifact", digest) and target.descriptor(digest) != desc:
+            raise IntegrityError(f"descriptor for {digest} conflicts with the store")
+    for (kind, record_id), rec in sorted(records.items()):
+        if kind == "artifact" and record_id in objects:
+            continue
+        target = _target(kind, rec)
+        if target.has_record(kind, record_id):
+            existing_bytes = target._record_path(kind, record_id).read_bytes()
+            if existing_bytes != canonical_bytes(rec.to_json()):
+                raise IntegrityError(f"{kind} {record_id} already exists with different content")
+
+    for digest in sorted(objects):
+        desc = records[("artifact", digest)]
+        assert isinstance(desc, ArtifactDescriptor)
+        got = _target("artifact", desc).put_bytes(
             files[_object_file(digest)],
             media_type=desc.media_type,
             visibility=desc.visibility,
@@ -1113,7 +1252,7 @@ def import_bundle(
             raise IntegrityError(f"descriptor for {digest} conflicts with the store")
     for (kind, record_id), rec in sorted(records.items()):
         if not (kind == "artifact" and record_id in objects):
-            store.put_record(rec)
+            _target(kind, rec).put_record(rec)
     for run_id in sorted(journals):
         _write_journal(store, run_id, files[f"events/{run_id}.jsonl"])
         store.events(run_id)  # re-verify the chain through the store's own reader

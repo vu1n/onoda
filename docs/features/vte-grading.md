@@ -5,6 +5,8 @@ paths:
   - "src/onoda/adapters/pi/vte.py"
   - "src/onoda/adapters/pi/vte_contract.py"
   - "src/onoda/adapters/pi/vte_audit.py"
+  - "src/onoda/adapters/pi/vte_review.py"
+  - "src/onoda/huddles.py"
   - "src/onoda/adapters/pi/run.py"
   - "src/onoda/adapters/pi/ingest.py"
   - "pi/extensions/onoda-task.ts"
@@ -15,12 +17,15 @@ entry:
   - "src/onoda/adapters/pi/vte.py:evaluate_vte_claims"
   - "src/onoda/adapters/pi/vte.py:vte_report"
   - "src/onoda/adapters/pi/vte_audit.py"
+  - "src/onoda/adapters/pi/vte_review.py:reanalyze_vte_run"
+  - "src/onoda/huddles.py:build_review_packet"
 tests:
   - "tests/test_pi_vte_grading.py"
   - "tests/test_pi_vte_end_to_end.py"
   - "tests/test_vte_grader_audit.py"
   - "tests/test_vte_contract.py"
   - "tests/test_pi_vte_faults.py"
+  - "tests/test_vte_huddles_loop.py"
 ---
 
 # VTE claims, identity grading and reports
