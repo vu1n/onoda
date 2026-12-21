@@ -589,6 +589,8 @@ class ProjectGate:
             current_status != reviewer_decision.action
             or type(current_seq) is not int
             or type(reviewer_decision.action_seq) is not int
+            or current_seq < 1
+            or reviewer_decision.action_seq < 1
             or current_seq != reviewer_decision.action_seq
         ):
             reasons.append("stale_reviewer_decision")

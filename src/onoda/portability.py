@@ -142,6 +142,27 @@ def _role(kind: str, key: str) -> str:
     return "other"
 
 
+def _walk_ref_strings(value: Any) -> list[str]:
+    """Every digest or record-ref string anywhere in a JSON structure (no skip keys)."""
+    found: list[str] = []
+
+    def walk(item: Any) -> None:
+        if isinstance(item, dict):
+            for k, v in item.items():
+                if isinstance(k, str) and (is_digest(k) or _RECORD_REF.match(k)):
+                    found.append(k)
+                walk(v)
+        elif isinstance(item, list):
+            for v in item:
+                walk(v)
+        elif isinstance(item, str):
+            if is_digest(item) or _RECORD_REF.match(item):
+                found.append(item)
+
+    walk(value)
+    return found
+
+
 def extract_refs(kind: str, data: dict[str, Any]) -> list[tuple[str, str]]:
     """(ref, role) pairs a record dict points at. Descriptors point at nothing."""
     if kind == "artifact":
@@ -155,12 +176,18 @@ def extract_refs(kind: str, data: dict[str, Any]) -> list[tuple[str, str]]:
                     continue
                 child_path = (*path, k)
                 # External solver binary fingerprint on Run.config.orca is not a stored object.
-                if kind == "run" and child_path == ("config", "orca", "binary_sha256"):
+                if (
+                    kind == "run"
+                    and child_path == ("config", "orca", "binary_sha256")
+                    and isinstance(v, str)
+                    and is_digest(v)
+                ):
                     continue
                 walk(v, k, role, child_path)
         elif isinstance(value, list):
+            list_path = (*path, "*")
             for v in value:
-                walk(v, key, role, path)
+                walk(v, key, role, list_path)
         elif isinstance(value, str):
             ref = _as_ref(kind, key, value)
             if ref is not None:
@@ -1140,9 +1167,9 @@ def import_bundle(
 
         for run_id, events in journals.items():
             for e in events:
-                event_refs = {ref for ref, _ in extract_refs("event", e.to_json())} | set(
-                    e.payload_refs.values()
-                )
+                event_refs = set(_walk_ref_strings(e.to_json())) | {
+                    ref for ref, _ in extract_refs("event", e.to_json())
+                }
                 for ref in sorted(event_refs):
                     if _is_eval_ref(ref):
                         raise VisibilityError(
@@ -1151,13 +1178,10 @@ def import_bundle(
         for (kind, record_id), rec in sorted(records.items()):
             if _target(kind, rec) is not store:
                 continue
-            record_refs = {ref for ref, _ in extract_refs(kind, rec.to_json())}
-            if kind == "run" and isinstance(rec, Run):
-                orca_cfg = rec.config.get("orca")
-                if isinstance(orca_cfg, dict):
-                    bsha = orca_cfg.get("binary_sha256")
-                    if isinstance(bsha, str) and is_digest(bsha):
-                        record_refs.add(bsha)
+            rec_json = rec.to_json()
+            record_refs = set(_walk_ref_strings(rec_json)) | {
+                ref for ref, _ in extract_refs(kind, rec_json)
+            }
             for ref in sorted(record_refs):
                 if _is_eval_ref(ref):
                     raise VisibilityError(

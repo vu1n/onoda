@@ -1171,6 +1171,26 @@ def test_huddles_packet_dedup_crash_recovery_reviewer_vs_project_gate(tmp_path):
             false_success_claims=0,
             controlled_comparison_complete=True,
         )
+    # action_seq == 0 is reserved for pending and cannot authorize promotion.
+    zero_seq_pkt = json.loads(canonical_bytes(stored_aba))
+    zero_seq_pkt["reviewer_action"]["action_seq"] = 0
+    zero_seq_dec = ReviewerDecision(
+        dedupe_digest=re_accepted.dedupe_digest,
+        action_seq=0,
+        reviewer="mallory",
+        action="accept_audit",
+        note="",
+        promoted=False,
+    )
+    zero_seq_gate = ProjectGate.evaluate_promotion(
+        packet=zero_seq_pkt,
+        reviewer_decision=zero_seq_dec,
+        false_accepts=0,
+        false_success_claims=0,
+        controlled_comparison_complete=True,
+    )
+    assert zero_seq_gate.promoted is False and zero_seq_gate.decision == "reject"
+    assert "stale_reviewer_decision" in zero_seq_gate.reasons
 
     # Tampered persisted room state file fails closed on reload.
     state_file = room_dir / "huddles_mock_room.json"
@@ -1442,9 +1462,38 @@ def test_round4_isolation_atomic_import_and_precommit_fork_guards(tmp_path):
             rebuilt.append(raw)
         files[ev_path] = b"\n".join(rebuilt) + b"\n"
 
+    def _mutate_run_config_list(files: dict[str, bytes]) -> None:
+        run_path = "records/run/ok-parent.json"
+        rec = json.loads(files[run_path])
+        rec["config"]["orca"] = [{"binary_sha256": eval_secret.digest}]
+        files[run_path] = canonical_bytes(rec)
+
+    def _mutate_run_config_eval_ref(files: dict[str, bytes]) -> None:
+        run_path = "records/run/ok-parent.json"
+        rec = json.loads(files[run_path])
+        rec["config"]["orca"]["binary_sha256"] = f"evaluation/{orig_ev.evaluation_id}"
+        files[run_path] = canonical_bytes(rec)
+
+    def _mutate_event_payload_skip_key(files: dict[str, bytes]) -> None:
+        ev_path = "events/ok-parent.jsonl"
+        lines = [json.loads(line) for line in files[ev_path].splitlines()]
+        prev: str | None = None
+        rebuilt: list[bytes] = []
+        for idx, line in enumerate(lines):
+            if idx == 0:
+                line["payload"]["causes"] = [eval_secret.digest]
+            line["prev_digest"] = prev
+            raw = canonical_bytes(line)
+            prev = sha256_digest(raw)
+            rebuilt.append(raw)
+        files[ev_path] = b"\n".join(rebuilt) + b"\n"
+
     for tag, mutator in [
         ("run_config", _mutate_run_config),
+        ("run_config_list", _mutate_run_config_list),
+        ("run_config_eval_ref", _mutate_run_config_eval_ref),
         ("event_payload", _mutate_event_payload),
+        ("event_payload_skip_key", _mutate_event_payload_skip_key),
         ("event_payload_refs", _mutate_event_payload_refs),
     ]:
         bad_bundle = tmp_path / f"smuggle-{tag}.bundle"
