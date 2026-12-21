@@ -745,18 +745,105 @@ def test_fork_refuses_fault_plan_and_never_forges_unexecuted_cache_hit(tmp_path)
         )
     assert set(store.list_record_ids("fork")) == forks_before
 
-    # Pi-shaped parent run (mode=pi-live, spool/broker_journal, job.<id>, orca-local, non-job)
-    # forks cleanly, strips Pi post-cut refs, and round-trips through export/import/replay.
+    # Parents carrying whole-session Pi artifacts (spool in run.created or spool/broker_journal
+    # in run.config) must be refused because RunView and export_bundle walk them past the cut.
+    from onoda.records import Checkpoint, InvocationReceipt, StepSpec, TaskManifest, Usage
+
+    for ws_case in (
+        "config_spool",
+        "config_broker_journal",
+        "event_spool_ref",
+        "event_spool_label",
+    ):
+        ws_store = Store(tmp_path / f"ws-agent-{ws_case}", clock=LogicalClock())
+        ws_eval = Store(
+            tmp_path / f"ws-eval-{ws_case}", clock=LogicalClock(), allowed_visibility=("evaluator",)
+        )
+        ws_spool = ws_store.put_bytes(
+            b"post-cut-spool-line\n", media_type="application/x-ndjson", labels=["pi-spool"]
+        )
+        ws_journal = ws_store.put_bytes(
+            b"post-cut-broker-journal\n", media_type="application/jsonl", labels=["broker-journal"]
+        )
+        ws_struct = ws_store.put_bytes(case.structure_bytes, media_type="chemical/x-xyz")
+        ws_task = TaskManifest.new(
+            task_id="pi-vte-ws",
+            inputs={"structure": ws_struct.digest},
+            permitted_context=["structure"],
+            split="development",
+            group_ids=["diazomethane"],
+            target={"case_id": case.manifest.case_id},
+            synthetic=False,
+        )
+        ws_store.put_record(ws_task)
+        ws_cfg: dict[str, object] = {
+            "task_kind": "vte",
+            "case_id": case.manifest.case_id,
+            "variant": "S1",
+            "mode": "pi-live",
+            "orca": {"binary_sha256": "sha256:" + "1" * 64, "stand_in": False},
+        }
+        if ws_case == "config_spool":
+            ws_cfg["spool"] = ws_spool.digest
+        elif ws_case == "config_broker_journal":
+            ws_cfg["broker_journal"] = ws_journal.digest
+        ws_store.put_record(
+            Run.new(
+                run_id="ws-parent",
+                experiment_id="exp",
+                task=ws_task.task_id,
+                config=ws_cfg,
+                quota_id="q",
+                created_at=ws_store.clock.now(),
+                labels=["pi-live", "S1"],
+            )
+        )
+        created_refs = {"run": "run/ws-parent", "task": "task/pi-vte-ws"}
+        if ws_case == "event_spool_ref":
+            created_refs["spool"] = ws_spool.digest
+        elif ws_case == "event_spool_label":
+            created_refs["session_trace"] = ws_spool.digest
+        ws_store.append_event(
+            "ws-parent", actor="pi", type="run.created", payload={}, payload_refs=created_refs
+        )
+        ws_cp = Checkpoint.new(
+            run_id="ws-parent",
+            event_seq=1,
+            boundary="job-collected",
+            phase="decide",
+            quiescent=True,
+            visible={"structure": ws_struct.digest},
+            frontier=[],
+            ancestry_cut={},
+            capabilities={"fork": "supported"},
+        )
+        ws_cp_d = ws_store.put_record(ws_cp)
+        ws_store.append_event(
+            "ws-parent",
+            actor="pi",
+            type="checkpoint",
+            payload={"boundary": "job-collected"},
+            payload_refs={"checkpoint": f"checkpoint/{ws_cp_d}"},
+        )
+        with pytest.raises(ForkError, match="whole-session artifact"):
+            fork_vte_run(
+                ws_store,
+                ws_eval,
+                "ws-parent",
+                ws_cp_d,
+                new_run_id="ws-child",
+                case=case,
+                new_claim=claim,
+                intervention={"kind": "decision-policy-change"},
+                reason="must fail closed on whole-session artifacts",
+            )
+        assert ws_store.list_record_ids("fork") == []
+
+    # Pi-shaped parent run without whole-session artifacts (mode=pi-live, job.<id>, orca-local,
+    # non-job decision receipt) forks cleanly and round-trips through export/import/replay.
     pi_store = Store(tmp_path / "pi-agent", clock=LogicalClock())
     pi_eval = Store(tmp_path / "pi-eval", clock=LogicalClock(), allowed_visibility=("evaluator",))
-    spool_desc = pi_store.put_bytes(
-        b"post-cut-spool-line\n", media_type="text/plain", labels=["pi-spool"]
-    )
-    journal_desc = pi_store.put_bytes(
-        b"post-cut-broker-journal\n", media_type="text/plain", labels=["broker-journal"]
-    )
     struct_d = pi_store.put_bytes(case.structure_bytes, media_type="chemical/x-xyz")
-    from onoda.records import Checkpoint, InvocationReceipt, StepSpec, TaskManifest, Usage
 
     pi_task = TaskManifest.new(
         task_id="pi-vte-diaz",
@@ -777,8 +864,6 @@ def test_fork_refuses_fault_plan_and_never_forges_unexecuted_cache_hit(tmp_path)
             "case_id": case.manifest.case_id,
             "variant": "S1",
             "mode": "pi-live",
-            "spool": spool_desc.digest,
-            "broker_journal": journal_desc.digest,
             "orca": {"binary_sha256": "sha256:" + "1" * 64, "stand_in": False},
         },
         quota_id="q",

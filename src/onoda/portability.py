@@ -1177,8 +1177,8 @@ def import_bundle(
                 rec = records.get((rk, rid))
                 if isinstance(rec, ArtifactDescriptor) and rec.visibility != "agent":
                     return True
-                return evaluator_store.has_object(rid) or evaluator_store.has_record(
-                    "artifact", rid
+                return is_digest(rid) and (
+                    evaluator_store.has_object(rid) or evaluator_store.has_record("artifact", rid)
                 )
             return False
 
