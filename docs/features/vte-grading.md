@@ -6,12 +6,14 @@ paths:
   - "src/onoda/adapters/pi/vte_contract.py"
   - "src/onoda/adapters/pi/vte_audit.py"
   - "src/onoda/adapters/pi/vte_review.py"
+  - "src/onoda/adapters/pi/vte_experiment.py"
   - "src/onoda/huddles.py"
   - "src/onoda/adapters/pi/run.py"
   - "src/onoda/adapters/pi/ingest.py"
   - "pi/extensions/onoda-task.ts"
   - "cases-dev/questdb/**"
   - "experiments/questdb/run.sh"
+  - "experiments/questdb/run_memory_gap.py"
   - "src/onoda/cli.py"
 entry:
   - "src/onoda/adapters/pi/vte.py:evaluate_vte_claims"
@@ -20,6 +22,7 @@ entry:
   - "src/onoda/adapters/pi/vte_review.py:reanalyze_vte_run"
   - "src/onoda/huddles.py:build_review_packet"
   - "src/onoda/huddles.py:build_wade_outcomes_export"
+  - "src/onoda/adapters/pi/vte_experiment.py:aggregate_memory_gap_experiment"
 tests:
   - "tests/test_pi_vte_grading.py"
   - "tests/test_pi_vte_end_to_end.py"
@@ -27,6 +30,7 @@ tests:
   - "tests/test_vte_contract.py"
   - "tests/test_pi_vte_faults.py"
   - "tests/test_vte_huddles_loop.py"
+  - "tests/test_vte_experiment.py"
 ---
 
 # VTE claims, identity grading and reports
@@ -69,3 +73,17 @@ end-to-end test assembles these inputs offline; the experiment runner is the liv
   run that independently printed the exact claimed state) are measured separately by the
   mutation audit, not counted as non-supporting `other_job` false accepts. Coverage alone is
   not accuracy, and equal accurate counts can hide different states.
+
+- The memory-gap experiment keeps the 56-slot paired dev design separate from the
+  #52 hill climb and blocks holdout until candidate freeze. Its offline Huddles/Wade
+  handoff includes no reference bytes; dev analysis reads only dev references.
+  Unknown spend suppresses ranking. A complete paired design requires every run's
+  finalized checkpoint, settled spool, and run summary without timeout or provider
+  error. Parallel live execution reserves the full cap for every in-flight run;
+  stop conditions settle active runs before ending the batch.
+- Memory-gap live runs use Pi variant `S1` for every arm. The run id and task's pinned
+  `doc:` inputs distinguish M0 from M1/F1; live tasks cannot carry extra documents.
+  Synthetic fixture tasks omit those docs, or validate only `doc:memory-*` inputs.
+  Split isolation runs before evaluator reference access. Live runs require pinned ladder and
+  memory inputs plus frozen caps and model; synthetic tasks with memory inputs still obey arm
+  isolation. Sum abstentions per run and round Pi spend upward to whole microdollars.
