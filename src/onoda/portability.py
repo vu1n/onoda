@@ -1148,22 +1148,39 @@ def import_bundle(
         if kind == "evaluation" and "evaluator" not in target.allowed_visibility:
             raise VisibilityError("evaluation records need an evaluator-authorized store")
     if evaluator_store is not None:
+        for (kind, record_id), rec in sorted(records.items()):
+            if (
+                kind == "artifact"
+                and isinstance(rec, ArtifactDescriptor)
+                and rec.visibility == "agent"
+                and (
+                    evaluator_store.has_object(record_id)
+                    or evaluator_store.has_record("artifact", record_id)
+                )
+            ):
+                raise VisibilityError(
+                    f"bundle declares visibility='agent' for evaluator-only artifact {record_id}"
+                )
 
         def _is_eval_ref(ref: str) -> bool:
             if is_digest(ref):
                 desc = records.get(("artifact", ref))
-                if isinstance(desc, ArtifactDescriptor):
-                    return desc.visibility != "agent"
+                if isinstance(desc, ArtifactDescriptor) and desc.visibility != "agent":
+                    return True
                 return evaluator_store.has_object(ref) or evaluator_store.has_record(
                     "artifact", ref
                 )
             rk, rid = _ref_key(ref)
             if rk == "evaluation":
                 return True
-            rec = records.get((rk, rid))
-            if isinstance(rec, ArtifactDescriptor):
-                return rec.visibility != "agent"
-            return rk == "artifact" and evaluator_store.has_record("artifact", rid)
+            if rk == "artifact":
+                rec = records.get((rk, rid))
+                if isinstance(rec, ArtifactDescriptor) and rec.visibility != "agent":
+                    return True
+                return evaluator_store.has_object(rid) or evaluator_store.has_record(
+                    "artifact", rid
+                )
+            return False
 
         for run_id, events in journals.items():
             for e in events:

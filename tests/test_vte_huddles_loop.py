@@ -1504,3 +1504,23 @@ def test_round4_isolation_atomic_import_and_precommit_fork_guards(tmp_path):
         )
         with pytest.raises(VisibilityError, match="evaluator-only"):
             import_bundle(bad_bundle, imp_a, evaluator_store=imp_e)
+
+    # 6. A bundle declaring visibility='agent' cannot shadow an existing evaluator_store artifact.
+    def _mutate_flip_eval_visibility_to_agent(files: dict[str, bytes]) -> None:
+        hex_id = eval_secret.digest.split(":", 1)[1]
+        desc_path = f"records/artifact/{hex_id}.json"
+        desc = json.loads(files[desc_path])
+        desc["visibility"] = "agent"
+        files[desc_path] = canonical_bytes(desc)
+
+    shadow_bundle = tmp_path / "shadow-eval-artifact.bundle"
+    _rewrite_bundle(base_bundle, shadow_bundle, _mutate_flip_eval_visibility_to_agent)
+    shadow_a = Store(tmp_path / "shadow-a", clock=LogicalClock())
+    shadow_e = Store(tmp_path / "shadow-e", clock=LogicalClock(), allowed_visibility=("evaluator",))
+    shadow_e.put_bytes(
+        b"protected-evaluator-secret", media_type="text/plain", visibility="evaluator"
+    )
+    with pytest.raises(VisibilityError, match="evaluator-only"):
+        import_bundle(shadow_bundle, shadow_a, evaluator_store=shadow_e)
+    assert not shadow_a.has_object(eval_secret.digest)
+    assert not shadow_a.has_record("artifact", eval_secret.digest)
