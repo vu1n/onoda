@@ -19,6 +19,7 @@ from onoda.adapters.pi.vte import (
 from onoda.adapters.pi.vte_audit import audit_runs
 from onoda.errors import CapabilityError, IntegrityError
 from onoda.huddles import (
+    _MAX_USD,
     WadeOutcomeInput,
     build_review_packet,
     build_shared_outcome_mapping,
@@ -245,8 +246,8 @@ def _stop_decision(
     if not complete:
         reasons.append("incomplete_paired_design")
     worsening = any(
-        report["molecules"][case].get("M1", {}).get("accurate_states", 0)
-        < report["molecules"][case].get("M0", {}).get("accurate_states", 0)
+        report["molecules"].get(case, {}).get("M1", {}).get("accurate_states", 0)
+        < report["molecules"].get(case, {}).get("M0", {}).get("accurate_states", 0)
         for case in spec.dev_cases
     )
     passed = (
@@ -282,6 +283,7 @@ def aggregate_memory_gap_experiment(
 ) -> dict[str, Any]:
     telemetry = telemetry or {}
     rows = []
+    audits_by_arm = defaultdict(list)
     case_ids = []
     run_ids = set()
     for agent, _evaluator, run_id, _arm in runs:
@@ -304,7 +306,6 @@ def aggregate_memory_gap_experiment(
             not match
             or match.group(1) != arm
             or case_id != f"questdb-{match.group(2)}"
-            or run.config.get("variant") not in ("S1", arm)
             or run.config.get("fault_plan") is not None
         ):
             raise IntegrityError(f"run identity or arm mismatch: {run_id}")
@@ -318,19 +319,23 @@ def aggregate_memory_gap_experiment(
             raise IntegrityError(f"evaluation case mismatch: {run_id}")
         m = ev.metrics
         synthetic = m["synthetic"] == "true"
+        if run.config.get("variant") not in (("S1", arm) if synthetic else ("S1",)):
+            raise IntegrityError(f"run identity or arm mismatch: {run_id}")
         # Pi records the S1 profile; staged task inputs distinguish memory arms.
         task = agent.get_record("task", run.task)
-        memory_inputs = {
-            key: digest for key, digest in task.inputs.items() if key.startswith("doc:memory-")
+        expected_paths = (_HARNESS,) if arm == "M0" else (_HARNESS, _PROJECT)
+        expected_docs = {
+            f"doc:{Path(path).name}": spec.pinned_digests[path] for path in expected_paths
         }
-        if memory_inputs or not synthetic:
-            expected = {_HARNESS} if arm == "M0" else {_HARNESS, _PROJECT}
-            actual = {key.removeprefix("doc:") for key in memory_inputs}
-            if actual != {Path(path).name for path in expected}:
+        doc_prefix = "doc:memory-" if synthetic else "doc:"
+        doc_inputs = {
+            key: digest for key, digest in task.inputs.items() if key.startswith(doc_prefix)
+        }
+        if doc_inputs or not synthetic:
+            if doc_inputs.keys() != expected_docs.keys():
                 raise IntegrityError(f"run {run_id} has memory documents outside {arm} arm")
-            for path in expected:
-                key = f"doc:{Path(path).name}"
-                if memory_inputs[key] != spec.pinned_digests[path]:
+            for key, digest in expected_docs.items():
+                if doc_inputs[key] != digest:
                     raise IntegrityError(f"run {run_id} has unpinned memory document: {key}")
         if not synthetic:
             orca = run.config.get("orca")
@@ -340,7 +345,8 @@ def aggregate_memory_gap_experiment(
                 or run.config.get("max_executions") != spec.max_executions
                 or run.config.get("max_requests") != spec.max_requests
                 or (
-                    isinstance(orca, dict) and orca.get("max_wall_seconds") != spec.max_wall_seconds
+                    not isinstance(orca, dict)
+                    or orca.get("max_wall_seconds") != spec.max_wall_seconds
                 )
                 or run.config.get("model")
                 != (spec.frontier_model if arm == spec.frontier_arm else spec.open_model)
@@ -348,6 +354,7 @@ def aggregate_memory_gap_experiment(
                 raise IntegrityError(f"run {run_id} violates frozen task or run config")
         counts = vte_job_counts(agent, run_id)
         audit = audit_runs(((agent, run_id),), case_for).as_dict()
+        audits_by_arm[arm].append(audit)
         variants = audit["variants"]
         meta = telemetry.get(run_id, RunTelemetry())
         if meta.cost_basis not in ("billed", "estimated", "unpriced"):
@@ -356,13 +363,18 @@ def aggregate_memory_gap_experiment(
             raise IntegrityError(f"inconsistent cost and cost basis for {run_id}")
         cost_usd = None
         if meta.cost_usd is not None:
+            if not isinstance(meta.cost_usd, str):
+                raise IntegrityError(f"invalid USD spend for {run_id}: {meta.cost_usd!r}")
             try:
                 amount = Decimal(meta.cost_usd)
-            except (InvalidOperation, TypeError) as exc:
+            except InvalidOperation as exc:
                 raise IntegrityError(f"invalid USD spend for {run_id}: {meta.cost_usd!r}") from exc
-            if not amount.is_finite() or amount < 0:
+            if not amount.is_finite() or amount < 0 or amount > _MAX_USD:
                 raise IntegrityError(f"invalid USD spend for {run_id}: {meta.cost_usd!r}")
-            cost_usd = format(amount.quantize(Decimal("0.000001"), rounding=ROUND_CEILING), "f")
+            try:
+                cost_usd = format(amount.quantize(Decimal("0.000001"), rounding=ROUND_CEILING), "f")
+            except InvalidOperation as exc:
+                raise IntegrityError(f"invalid USD spend for {run_id}: {meta.cost_usd!r}") from exc
             usd_to_microdollars(cost_usd)
         if any(v is not None and v < 0 for v in (meta.run_wall_seconds, meta.solver_wall_seconds)):
             raise IntegrityError("negative wall time")
@@ -429,13 +441,22 @@ def aggregate_memory_gap_experiment(
             if r["repeat"] in paired
         }
         molecules[case_id] = molecule
-    arm_audits = {
-        arm: audit_runs(
-            ((agent, run_id) for agent, _evaluator, run_id, run_arm in runs if run_arm == arm),
-            case_for,
-        ).as_dict()
-        for arm in by_arm
-    }
+    # Reuse per-run audits: grading again would reread references and double the work.
+    arm_audits = {}
+    for arm, audits in audits_by_arm.items():
+        variants = defaultdict(lambda: {"graded": 0, "accepted": 0})
+        for audit in audits:
+            for name, counts in audit["variants"].items():
+                variants[name]["graded"] += counts["graded"]
+                variants[name]["accepted"] += counts["accepted"]
+        arm_audits[arm] = {
+            "states": sum(audit["states"] for audit in audits),
+            "baseline_accurate": sum(audit["baseline_accurate"] for audit in audits),
+            "variants": {name: variants[name] for name in sorted(variants)},
+            "false_accepts": sum(audit["false_accepts"] for audit in audits),
+            "measured_only": sorted({name for audit in audits for name in audit["measured_only"]}),
+            "examples": [example for audit in audits for example in audit["examples"]][:20],
+        }
     report = {
         "schema": EXPERIMENT_SCHEMA,
         "experiment_id": spec.experiment_id,

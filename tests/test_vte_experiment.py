@@ -228,6 +228,33 @@ def test_stop_guards(tmp_path):
     assert _stop_decision(report, spec, False)["promotion_recommendation"] == "hold"
 
 
+def test_partial_dev_subset_stops_without_missing_molecule_error(tmp_path):
+    spec, runs, telemetry = _sample_runs(tmp_path)
+    subset = [row for row in runs if row[2].endswith("ketene-r1")]
+    report = aggregate_memory_gap_experiment(subset, _case_for, spec, telemetry)
+    decision = report["stop_decision"]
+    assert decision["promotion_recommendation"] == "stop_rejected"
+    assert "incomplete_paired_design" in decision["stop_reasons"]
+
+
+def test_audit_runs_once_per_run(tmp_path, monkeypatch):
+    import onoda.adapters.pi.vte_experiment as experiment
+
+    spec, runs, telemetry = _sample_runs(tmp_path)
+    original = experiment.audit_runs
+    audited = []
+
+    def count_audits(selected, case_for):
+        selected = tuple(selected)
+        audited.extend(run_id for _agent, run_id in selected)
+        return original(selected, case_for)
+
+    monkeypatch.setattr(experiment, "audit_runs", count_audits)
+    report = aggregate_memory_gap_experiment(runs, _case_for, spec, telemetry)
+    assert sorted(audited) == sorted(run_id for _agent, _evaluator, run_id, _arm in runs)
+    assert report["arms"]["M1"]["audit"]["states"] == 2
+
+
 def test_cli_fails_closed_and_plan_contract():
     plan = subprocess.run(
         [sys.executable, str(CLI), "--plan"], cwd=ROOT, capture_output=True, text=True
@@ -417,6 +444,15 @@ def test_live_run_requires_pinned_inputs(tmp_path, monkeypatch, missing):
         inputs.pop("ladder", None)
     monkeypatch.setattr(
         agent,
+        "run_record",
+        lambda requested: (
+            run.model_copy(update={"config": {**run.config, "variant": "S1"}})
+            if requested == run_id
+            else Store.run_record(agent, requested)
+        ),
+    )
+    monkeypatch.setattr(
+        agent,
         "get_record",
         lambda kind, record_id: (
             task.model_copy(update={"inputs": inputs})
@@ -445,6 +481,9 @@ def test_live_run_requires_pinned_inputs(tmp_path, monkeypatch, missing):
         ("max_requests", 201),
         ("max_wall_seconds", 1801),
         ("model", "wrong/model"),
+        ("orca", None),
+        ("variant", "M0"),
+        ("extra_doc", "sha256:" + "0" * 64),
     ],
 )
 def test_live_run_requires_frozen_caps(tmp_path, monkeypatch, override, value):
@@ -462,13 +501,16 @@ def test_live_run_requires_frozen_caps(tmp_path, monkeypatch, override, value):
     }
     config = {
         **run.config,
+        "variant": "S1",
         "report_reminder": True,
         "max_executions": spec.max_executions,
         "max_requests": spec.max_requests,
         "orca": {"max_wall_seconds": spec.max_wall_seconds},
         "model": spec.open_model,
     }
-    if override == "max_wall_seconds":
+    if override == "extra_doc":
+        inputs["doc:project.md"] = value
+    elif override == "max_wall_seconds":
         config["orca"][override] = value
     else:
         config[override] = value
@@ -499,7 +541,7 @@ def test_live_run_requires_frozen_caps(tmp_path, monkeypatch, override, value):
         return ev
 
     monkeypatch.setattr(experiment, "_latest_vte_evaluation", live_evaluation)
-    with pytest.raises(IntegrityError, match="frozen task or run config"):
+    with pytest.raises(IntegrityError, match="memory documents|frozen task|identity or arm"):
         aggregate_memory_gap_experiment(runs, _case_for, spec, telemetry)
 
 
@@ -563,3 +605,11 @@ def test_submicrodollar_cost_rounds_up(tmp_path):
     telemetry[runs[0][2]] = RunTelemetry(cost_usd="0.371331600000000038", cost_basis="billed")
     report = aggregate_memory_gap_experiment(runs, _case_for, spec, telemetry)
     assert report["runs"][0]["cost_usd"] == "0.371332"
+
+
+@pytest.mark.parametrize("cost_usd", [0.5, True, "1e30"])
+def test_invalid_cost_type_or_range(tmp_path, cost_usd):
+    spec, runs, telemetry = _sample_runs(tmp_path)
+    telemetry[runs[0][2]] = RunTelemetry(cost_usd=cost_usd, cost_basis="estimated")
+    with pytest.raises(IntegrityError, match="invalid USD spend"):
+        aggregate_memory_gap_experiment(runs, _case_for, spec, telemetry)
