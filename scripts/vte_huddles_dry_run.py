@@ -32,7 +32,7 @@ from onoda.adapters.pi.vte_review import (
 from onoda.canonical import canonical_bytes, sha256_digest
 from onoda.clock import LogicalClock
 from onoda.errors import CapabilityError, IntegrityError
-from onoda.forks import RunView
+from onoda.forks import RunView, whole_session_artifact_digests
 from onoda.huddles import (
     LocalMockHuddles,
     ProjectGate,
@@ -498,13 +498,17 @@ def run_real_run_review(
         reason="Offline fresh-store audit fork of recorded Pi VTE run",
     )
 
-    whole_digests = [
-        d
-        for k in ("spool", "broker_journal", "script")
-        if isinstance((d := parent_run.config.get(k)), str)
-    ]
+    whole_digests = sorted(
+        whole_session_artifact_digests(
+            parent_run,
+            agent.events(run_id),
+            lambda d: agent.descriptor(d) if agent.has_record("artifact", d) else None,
+        )
+    )
     child_view = RunView(agent, child_run_id)
     whole_hidden_in_view = all(not child_view.can_see(d) for d in whole_digests)
+    if not whole_hidden_in_view:
+        raise RuntimeError("ancestor whole-session artifacts leaked into child RunView")
 
     bundle_dir = work_root / "bundle"
     manifest = export_bundle(
@@ -518,6 +522,8 @@ def run_real_run_review(
     )
     import_report = import_bundle(bundle_dir, fresh_agent, evaluator_store=fresh_eval)
     whole_excluded_on_import = all(not fresh_agent.has_object(d) for d in whole_digests)
+    if not whole_excluded_on_import:
+        raise RuntimeError("ancestor whole-session artifact bytes entered fresh store")
     replay_report = replay_run(fresh_agent, child_run_id)
     caps = inspect_capabilities(fresh_agent, child_run_id)
 
@@ -613,7 +619,10 @@ def run_real_run_review(
         packet=stored_packet,
         reviewer_decision=accepted,
         false_accepts=audit_report.false_accepts,
-        false_success_claims=int(fork_rec["evaluation"].metrics["false_success_claims"]),
+        false_success_claims=max(
+            int(fork_rec["evaluation"].metrics["false_success_claims"]),
+            int(reanalyzed_ev.metrics["false_success_claims"]),
+        ),
         controlled_comparison_complete=False,
         heldout_untouched=True,
     )

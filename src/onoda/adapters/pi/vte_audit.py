@@ -33,6 +33,7 @@ from decimal import Decimal
 from onoda.adapters.pi.ingest import run_vte_claim
 from onoda.adapters.pi.vte import _BLOCKING_FIELDS, VteJob, _vte_jobs, evaluate_vte_claims
 from onoda.adapters.pi.vte_contract import ClaimedVte, VteClaim
+from onoda.canonical import sha256_digest
 from onoda.clock import LogicalClock
 from onoda.science.orca_parser import OrcaObservation, parse_orca_output
 from onoda.science.vte import (
@@ -122,7 +123,7 @@ def _job_independently_prints_state(
     cs: ClaimedVte,
     job: VteJob,
     method: str,
-    observations: dict[str, OrcaObservation],
+    observations: dict[tuple[str, str], OrcaObservation],
     job_id: str,
 ) -> bool:
     """Whether `job` independently printed the exact converged `(method, spin, irrep, energy)`.
@@ -130,11 +131,16 @@ def _job_independently_prints_state(
     Checked directly via the deterministic ORCA parser (never by calling the grader under test)
     so a broken grader cannot hide non-supporting `other_job` accepts as coincident.
     """
-    if not (job.executed_here or job.cache_hit) or (job.executed_here and job.cache_hit):
+    if method == "CASSCF":
         return False
-    obs = observations.get(job_id)
+    exec_here = job.executed_here is True
+    cache_hit = job.cache_hit is True
+    if not (exec_here or cache_hit) or (exec_here and cache_hit):
+        return False
+    cache_key = (job_id, sha256_digest(job.output))
+    obs = observations.get(cache_key)
     if obs is None:
-        obs = observations[job_id] = parse_orca_output(job.output)
+        obs = observations[cache_key] = parse_orca_output(job.output)
     if any(p.field in _BLOCKING_FIELDS for p in obs.problems):
         return False
     listing = [s for s in obs.mr_states if s.method == method]
@@ -158,7 +164,7 @@ def variants(
     jobs: Jobs,
     references: VteReferences,
     *,
-    observations: dict[str, OrcaObservation] | None = None,
+    observations: dict[tuple[str, str], OrcaObservation] | None = None,
 ) -> Iterator[Variant]:
     """Known-wrong versions of a supported claimed state, each with the jobs it is graded on."""
     job = jobs[cs.job_id]
@@ -205,7 +211,7 @@ def audit_claim(
 ) -> None:
     """Grade every supported state of `claim` alone and as each variant; add to `report`."""
     run_jobs = dict(jobs)
-    obs_cache: dict[str, OrcaObservation] = {}
+    obs_cache: dict[tuple[str, str], OrcaObservation] = {}
     count = [0]
 
     def grade(states: Iterable[ClaimedVte], graded_jobs: Jobs):

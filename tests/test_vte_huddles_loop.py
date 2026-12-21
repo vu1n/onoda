@@ -56,6 +56,7 @@ from onoda.huddles import (
     ProjectGate,
     ReviewerDecision,
     SimulatedCrashError,
+    WadeOutcomeInput,
     build_review_packet,
     build_shared_outcome_mapping,
     build_wade_outcomes_export,
@@ -937,38 +938,47 @@ def test_fork_refuses_fault_plan_and_never_forges_unexecuted_cache_hit(tmp_path)
     assert not RunView(pi_store, "pi-live-audit-fork").can_see(spool_desc.digest)
     assert not RunView(pi_store, "pi-live-audit-fork").can_see(journal_desc.digest)
 
-    # Checkpoint that embeds a whole-session artifact directly in visible is still refused.
-    bad_vis_cp = Checkpoint.new(
-        run_id="pi-live-parent",
-        event_seq=4,
-        boundary="job-collected",
-        phase="decide",
-        quiescent=True,
-        visible={"structure": struct_d.digest, "spool": spool_desc.digest},
-        frontier=["pi-live-parent.i001"],
-        ancestry_cut={},
-        capabilities={"fork": "supported"},
-    )
-    bad_vis_d = pi_store.put_record(bad_vis_cp)
-    pi_store.append_event(
-        "pi-live-parent",
-        actor="pi",
-        type="checkpoint",
-        payload={"boundary": "job-collected"},
-        payload_refs={"checkpoint": f"checkpoint/{bad_vis_d}"},
-    )
-    with pytest.raises(ForkError, match="whole-session"):
-        fork_vte_run(
-            pi_store,
-            pi_eval,
-            "pi-live-parent",
-            bad_vis_d,
-            new_run_id="pi-bad-vis-fork",
-            case=case,
-            new_claim=claim,
-            intervention={"kind": "decision-policy-change"},
-            reason="checkpoint visible map cannot expose whole-session spool",
+    # Checkpoint that embeds a whole-session artifact directly in visible (by key, 'script',
+    # or unlabeled ancestor whole-session digest under another key) is still refused.
+    unlabeled_script = pi_store.put_bytes(b"script-trace\n", media_type="text/plain")
+    for bad_idx, bad_vis in enumerate(
+        [
+            {"structure": struct_d.digest, "spool": spool_desc.digest},
+            {"structure": struct_d.digest, "script": unlabeled_script.digest},
+            {"structure": struct_d.digest, "notes": spool_desc.digest},
+        ]
+    ):
+        bad_vis_cp = Checkpoint.new(
+            run_id="pi-live-parent",
+            event_seq=5 + bad_idx,
+            boundary="job-collected",
+            phase="decide",
+            quiescent=True,
+            visible=bad_vis,
+            frontier=["pi-live-parent.i001"],
+            ancestry_cut={},
+            capabilities={"fork": "supported"},
         )
+        bad_vis_d = pi_store.put_record(bad_vis_cp)
+        pi_store.append_event(
+            "pi-live-parent",
+            actor="pi",
+            type="checkpoint",
+            payload={"boundary": "job-collected"},
+            payload_refs={"checkpoint": f"checkpoint/{bad_vis_d}"},
+        )
+        with pytest.raises(ForkError, match="whole-session"):
+            fork_vte_run(
+                pi_store,
+                pi_eval,
+                "pi-live-parent",
+                bad_vis_d,
+                new_run_id=f"pi-bad-vis-fork-{bad_idx}",
+                case=case,
+                new_claim=claim,
+                intervention={"kind": "decision-policy-change"},
+                reason="checkpoint visible map cannot expose whole-session artifact",
+            )
 
     pi_bundle = tmp_path / "pi-fork.bundle"
     pi_manifest = export_bundle(
@@ -1059,6 +1069,63 @@ def test_fork_refuses_fault_plan_and_never_forges_unexecuted_cache_hit(tmp_path)
             Store(tmp_path / "pi-fo-a", clock=LogicalClock()),
             evaluator_store=Store(
                 tmp_path / "pi-fo-e", clock=LogicalClock(), allowed_visibility=("evaluator",)
+            ),
+        )
+
+    # Putting an ancestor spool digest into child Run.config does NOT exempt it from cut exclusion,
+    # and labeling a required pre-cut invocation input as pi-spool / parent.config['script']
+    # cannot mask its deletion as 'ancestor-post-cut-whole-session'.
+    child_note_bundle = tmp_path / "pi-child-note-spool.bundle"
+    shutil.copytree(smuggled_bundle, child_note_bundle)
+    child_run_p = child_note_bundle / "records" / "run" / "pi-live-audit-fork.json"
+    child_run_data = json.loads(child_run_p.read_bytes())
+    child_run_data["config"]["note_ref"] = spool_desc.digest
+    child_run_p.write_bytes(canonical_bytes(child_run_data))
+    cn_files = {
+        p.relative_to(child_note_bundle).as_posix(): p.read_bytes()
+        for p in sorted(child_note_bundle.rglob("*"))
+        if p.is_file()
+    }
+    cn_manifest = json.loads(cn_files["manifest.json"])
+    cn_manifest["inventory"] = [
+        {"path": p, "size": len(cn_files[p]), "digest": sha256_digest(cn_files[p])}
+        for p in sorted(cn_files)
+        if p != "manifest.json"
+    ]
+    (child_note_bundle / "manifest.json").write_bytes(canonical_bytes(cn_manifest))
+    with pytest.raises(VisibilityError, match="past cut"):
+        import_bundle(
+            child_note_bundle,
+            Store(tmp_path / "pi-cn-a", clock=LogicalClock()),
+            evaluator_store=Store(
+                tmp_path / "pi-cn-e", clock=LogicalClock(), allowed_visibility=("evaluator",)
+            ),
+        )
+
+    masked_req_bundle = tmp_path / "pi-masked-required.bundle"
+    shutil.copytree(forged_omit_bundle, masked_req_bundle)
+    parent_run_p = masked_req_bundle / "records" / "run" / "pi-live-parent.json"
+    parent_run_data = json.loads(parent_run_p.read_bytes())
+    parent_run_data["config"]["script"] = j1_out.digest
+    parent_run_p.write_bytes(canonical_bytes(parent_run_data))
+    mr_files = {
+        p.relative_to(masked_req_bundle).as_posix(): p.read_bytes()
+        for p in sorted(masked_req_bundle.rglob("*"))
+        if p.is_file()
+    }
+    mr_manifest = json.loads(mr_files["manifest.json"])
+    mr_manifest["inventory"] = [
+        {"path": p, "size": len(mr_files[p]), "digest": sha256_digest(mr_files[p])}
+        for p in sorted(mr_files)
+        if p != "manifest.json"
+    ]
+    (masked_req_bundle / "manifest.json").write_bytes(canonical_bytes(mr_manifest))
+    with pytest.raises(ImportRejected, match="not a cut-ancestor whole-session"):
+        import_bundle(
+            masked_req_bundle,
+            Store(tmp_path / "pi-mr-a", clock=LogicalClock()),
+            evaluator_store=Store(
+                tmp_path / "pi-mr-e", clock=LogicalClock(), allowed_visibility=("evaluator",)
             ),
         )
 
@@ -1690,10 +1757,9 @@ def test_thread_02_shared_mapping_and_wade_outcomes_export(tmp_path):
     assert usd_to_microdollars("0.40") == 400_000
     assert usd_to_microdollars("0.00") == 0
     assert usd_to_microdollars(None) is None
-    with pytest.raises(IntegrityError):
-        usd_to_microdollars(0.40)  # type: ignore[arg-type]
-    with pytest.raises(IntegrityError):
-        usd_to_microdollars("-0.01")
+    for bad_usd in (0.40, True, "-0.01", "NaN", "sNaN", "Infinity", "-Infinity", "1e15"):
+        with pytest.raises(IntegrityError):
+            usd_to_microdollars(bad_usd)  # type: ignore[arg-type]
 
     event_time = "2026-12-21T00:00:00Z"
     packet = build_review_packet(
@@ -1806,6 +1872,84 @@ def test_thread_02_shared_mapping_and_wade_outcomes_export(tmp_path):
     assert r0["independently_accepted"] is True
     assert r0["verdict_status"] == "accepted"
     assert r0["followup_status"] == "pending"
+    # Every emitted row key is declared in schema.properties and covers all schema.required keys.
+    row_schema = exported["schema"]
+    assert row_schema["additionalProperties"] is False
+    for row in exported["rows"]:
+        assert set(row_schema["required"]).issubset(row)
+        assert set(row).issubset(row_schema["properties"])
+
+    # Strict validation: reject mismatched decisions, unknown cost_basis, trailing newlines,
+    # and negative/canceling counts in build_wade_outcomes_export.
+    wrong_dec = ReviewerDecision(
+        dedupe_digest="sha256:" + "f" * 64,
+        action_seq=1,
+        reviewer="mallory",
+        action="accept_audit",
+        note="",
+        promoted=False,
+    )
+    with pytest.raises(IntegrityError, match="dedupe digest"):
+        build_shared_outcome_mapping(
+            packet=stored,
+            room=room.room,
+            policy_revision="audit-fix-v1",
+            event_time=event_time,
+            reviewer_decision=wrong_dec,
+        )
+    with pytest.raises(IntegrityError, match="cost_basis"):
+        wade_outcome_from_packet(
+            packet=stored,
+            objective_id="obj-1",
+            assignment_id="asgn-1",
+            room_id="questdb-audit-dryrun",
+            arm_id="S1",
+            route="onoda:offline",
+            policy_revision="audit-fix-v1",
+            assigned_at=event_time,
+            cost_basis="bogus",  # type: ignore[arg-type]
+        )
+    with pytest.raises(IntegrityError, match="room_id"):
+        wade_outcome_from_packet(
+            packet=stored,
+            objective_id="obj-1",
+            assignment_id="asgn-1",
+            room_id="questdb-audit-dryrun\n",
+            arm_id="S1",
+            route="onoda:offline",
+            policy_revision="audit-fix-v1",
+            assigned_at=event_time,
+        )
+    with pytest.raises(IntegrityError, match="assigned_at"):
+        wade_outcome_from_packet(
+            packet=stored,
+            objective_id="obj-1",
+            assignment_id="asgn-1",
+            room_id="questdb-audit-dryrun",
+            arm_id="S1",
+            route="onoda:offline",
+            policy_revision="audit-fix-v1",
+            assigned_at=f"{event_time}\n",
+        )
+    bad_neg = WadeOutcomeInput(
+        objective_id="obj-neg",
+        assignment_id="asgn-neg",
+        room_id="questdb-audit-dryrun",
+        arm_id="S1",
+        route="onoda:offline",
+        policy_revision="audit-fix-v1",
+        assigned_at=event_time,
+        billed_microdollars=-400_000,
+        unpriced_attempts=-1,
+        attempt_count=0,
+    )
+    with pytest.raises(IntegrityError):
+        build_wade_outcomes_export(
+            [row_unpriced, bad_neg],
+            snapshot_at=event_time,
+            as_of=event_time,
+            since=event_time,
+        )
 
     # Protected reference material cannot leak into Wade export.
     leaked_row = wade_outcome_from_packet(

@@ -33,6 +33,7 @@ from onoda.forks import (
     WHOLE_SESSION_CONFIG_KEYS,
     WHOLE_SESSION_LABELS,
     WHOLE_SESSION_REF_KEYS,
+    whole_session_artifact_digests,
 )
 from onoda.records import (
     Checkpoint,
@@ -838,7 +839,12 @@ def record_synthetic_vte_run(
 
 
 def _check_visible_excludes_whole_session(
-    store: Store, run_id: str, visible: Mapping[str, str]
+    store: Store,
+    run_id: str,
+    visible: Mapping[str, str],
+    *,
+    ancestry_cut: Mapping[str, int] | None = None,
+    cp_seq: int | None = None,
 ) -> None:
     """Refuse checkpoints whose `visible` map directly embeds a whole-session artifact.
 
@@ -847,21 +853,46 @@ def _check_visible_excludes_whole_session(
     so ingested Pi runs can be forked safely; a checkpoint that places one in `visible`
     would copy it directly into the child's own visible state and must still be refused.
     """
+    forbidden_keys = WHOLE_SESSION_REF_KEYS | set(WHOLE_SESSION_CONFIG_KEYS)
+    desc_for = lambda d: store.descriptor(d) if store.has_record("artifact", d) else None  # noqa: E731
+    known_whole: set[str] = set()
+    parent_events = store.events(run_id)
+    if cp_seq is not None:
+        parent_events = [e for e in parent_events if e.seq <= cp_seq]
+    known_whole |= whole_session_artifact_digests(
+        store.run_record(run_id) if store.has_record("run", run_id) else None,
+        parent_events,
+        desc_for,
+    )
+    for anc_id, anc_seq in (ancestry_cut or {}).items():
+        anc_events = [e for e in store.events(anc_id) if e.seq <= anc_seq]
+        known_whole |= whole_session_artifact_digests(
+            store.run_record(anc_id) if store.has_record("run", anc_id) else None,
+            anc_events,
+            desc_for,
+        )
+
     for vis_key, vis_val in visible.items():
-        if vis_key in WHOLE_SESSION_REF_KEYS:
+        if vis_key in forbidden_keys:
             raise ForkError(
                 f"cannot fork {run_id}: checkpoint visible map carries whole-session {vis_key!r}"
             )
         digest = (
             vis_val[9:] if isinstance(vis_val, str) and vis_val.startswith("artifact/") else vis_val
         )
-        if isinstance(digest, str) and is_digest(digest) and store.has_record("artifact", digest):
-            desc = store.descriptor(digest)
-            if WHOLE_SESSION_LABELS & set(desc.labels):
+        if isinstance(digest, str) and is_digest(digest):
+            if digest in known_whole:
                 raise ForkError(
-                    f"cannot fork {run_id}: checkpoint visible map carries whole-session "
-                    f"artifact {digest} ({sorted(desc.labels)})"
+                    f"cannot fork {run_id}: checkpoint visible map carries ancestor "
+                    f"whole-session artifact {digest}"
                 )
+            if store.has_record("artifact", digest):
+                desc = store.descriptor(digest)
+                if WHOLE_SESSION_LABELS & set(desc.labels):
+                    raise ForkError(
+                        f"cannot fork {run_id}: checkpoint visible map carries whole-session "
+                        f"artifact {digest} ({sorted(desc.labels)})"
+                    )
 
 
 # fork before the disputed decision; invalidate downstream artifacts while keeping parent readable
@@ -940,7 +971,9 @@ def fork_vte_run(
 
     # Refuse checkpoints whose visible map embeds a whole-session artifact directly
     # (ancestor Run.config / pre-cut run.created refs are excluded by RunView and export_bundle).
-    _check_visible_excludes_whole_session(store, parent_run_id, cp.visible)
+    _check_visible_excludes_whole_session(
+        store, parent_run_id, cp.visible, ancestry_cut=cp.ancestry_cut, cp_seq=cp_seq
+    )
 
     # Collect pre-cut committed invocation ids so carried frontier entries are journal-verified,
     # and refuse checkpoints at or after an existing pi.claim decision.

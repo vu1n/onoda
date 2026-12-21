@@ -31,7 +31,7 @@ from typing import Any, Literal, Protocol
 
 import rfc8785
 
-from onoda.canonical import canonical_bytes, digest_of, sha256_digest
+from onoda.canonical import _MAX_SAFE_INT, canonical_bytes, digest_of, sha256_digest
 from onoda.errors import CapabilityError, IntegrityError, OnodaError, VisibilityError
 
 HUDDLES_PACKET_SCHEMA = "onoda.huddles-review-packet/1"
@@ -51,9 +51,15 @@ _REVIEWER_ACTIONS: dict[str, ReviewerAction] = {
     "accept_audit": "accept_audit",
 }
 REVIEWER_ACTIONS: tuple[ReviewerAction, ...] = tuple(_REVIEWER_ACTIONS.values())
-_HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
-_HUDDLES_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
-_INSTANT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$")
+_HEX64 = re.compile(r"[0-9a-fA-F]{64}")
+_HUDDLES_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_INSTANT_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z")
+_COST_BASES = frozenset({"billed", "estimated", "unpriced"})
+_LINKAGES = frozenset({"linked", "unlinked"})
+_FINDING_STATUSES = frozenset({"unknown", "rejected", "accepted", "invalidated", "conflicted"})
+_FOLLOWUP_STATUSES = frozenset(
+    {"not_applicable", "pending", "confirmed", "missing_observation", "reversed"}
+)
 
 
 class SimulatedCrashError(OnodaError):
@@ -105,7 +111,7 @@ def _needle_variants(needle: bytes | str) -> list[bytes]:
 
     # Bare and uppercase hex variants for sha256 digests.
     maybe_hex = text[7:] if text.startswith("sha256:") else text
-    if _HEX64.match(maybe_hex):
+    if _HEX64.fullmatch(maybe_hex):
         _add_unique(variants, maybe_hex.lower().encode("utf-8"))
         _add_unique(variants, maybe_hex.upper().encode("utf-8"))
 
@@ -674,7 +680,7 @@ class ProjectGate:
 
 
 def _check_instant(value: str, label: str) -> str:
-    if not isinstance(value, str) or not _INSTANT_RE.match(value):
+    if not isinstance(value, str) or not _INSTANT_RE.fullmatch(value):
         raise IntegrityError(f"{label} must be an RFC 3339 UTC instant with 'Z' suffix")
     try:
         parsed = datetime.fromisoformat(value[:-1]).replace(tzinfo=UTC)
@@ -686,27 +692,89 @@ def _check_instant(value: str, label: str) -> str:
 
 
 def _check_huddles_id(value: str, label: str) -> str:
-    if not isinstance(value, str) or not _HUDDLES_ID_RE.match(value):
+    if not isinstance(value, str) or not _HUDDLES_ID_RE.fullmatch(value):
         raise IntegrityError(f"{label} must match ^[A-Za-z0-9_-]{{1,128}}$; got {value!r}")
     return value
 
 
+def _check_non_empty_str(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not value or "\n" in value or "\r" in value:
+        raise IntegrityError(f"{label} must be a non-empty single-line string")
+    return value
+
+
+def _check_non_neg_int(value: Any, label: str) -> int:
+    if type(value) is not int or value < 0 or value > _MAX_SAFE_INT:
+        raise IntegrityError(f"{label} must be an int in [0, {_MAX_SAFE_INT}]; got {value!r}")
+    return value
+
+
+def _check_bool(value: Any, label: str) -> bool:
+    if type(value) is not bool:
+        raise IntegrityError(f"{label} must be a bool; got {value!r}")
+    return value
+
+
 def usd_to_microdollars(value: str | Decimal | int | None) -> int | None:
-    """Convert an exact USD decimal string to non-negative integer microdollars."""
+    """Convert an exact USD decimal string to non-negative IEEE-754 safe integer microdollars."""
     if value is None:
         return None
-    if isinstance(value, bool) or isinstance(value, float):
+    if isinstance(value, bool) or not isinstance(value, (str, Decimal, int)):
         raise IntegrityError("USD spend must be a decimal string, Decimal, or int, never float")
     try:
-        dec = Decimal(str(value))
+        dec = value if isinstance(value, Decimal) else Decimal(str(value))
     except InvalidOperation as exc:
         raise IntegrityError(f"invalid USD spend {value!r}") from exc
+    if not dec.is_finite():
+        raise IntegrityError(f"non-finite USD spend {value!r}")
     if dec < 0:
         raise IntegrityError(f"negative USD spend {value!r}")
     scaled = dec * MICRODOLLARS_PER_USD
     if scaled != int(scaled):
         raise IntegrityError(f"USD spend {value!r} has sub-microdollar precision")
-    return int(scaled)
+    micro = int(scaled)
+    if micro > _MAX_SAFE_INT:
+        raise IntegrityError(f"USD spend {value!r} exceeds IEEE-754 safe integer range")
+    return micro
+
+
+def _validate_packet_decisions(
+    packet: dict[str, Any],
+    reviewer_decision: ReviewerDecision | None,
+    gate_decision: GateDecision | None,
+) -> None:
+    if not isinstance(packet, dict) or packet.get("schema") != HUDDLES_PACKET_SCHEMA:
+        raise IntegrityError("invalid Huddles review packet schema")
+    expected_dedupe = packet_dedupe(packet["run_id"], packet["evaluator_revision"], packet["gate"])
+    if packet.get("dedupe") != expected_dedupe:
+        raise IntegrityError("packet dedupe identity is inconsistent with run/evaluator/gate")
+    ra = packet.get("reviewer_action")
+    if not isinstance(ra, dict):
+        raise IntegrityError("packet reviewer_action must be a mapping")
+    if reviewer_decision is not None:
+        if not isinstance(reviewer_decision, ReviewerDecision):
+            raise IntegrityError("reviewer_decision must be a ReviewerDecision")
+        if reviewer_decision.promoted is not False:
+            raise IntegrityError("reviewer decision cannot carry promoted=True")
+        if reviewer_decision.dedupe_digest != expected_dedupe["digest"]:
+            raise IntegrityError("reviewer_decision does not match packet dedupe digest")
+        if (
+            type(reviewer_decision.action_seq) is not int
+            or reviewer_decision.action_seq < 1
+            or ra.get("status") != reviewer_decision.action
+            or type(ra.get("action_seq")) is not int
+            or ra.get("action_seq") != reviewer_decision.action_seq
+        ):
+            raise IntegrityError("reviewer_decision is stale or inconsistent with packet state")
+    if gate_decision is not None:
+        if not isinstance(gate_decision, GateDecision):
+            raise IntegrityError("gate_decision must be a GateDecision")
+        if (
+            gate_decision.run_id != packet["run_id"]
+            or gate_decision.evaluator_revision != packet["evaluator_revision"]
+            or gate_decision.gate != packet["gate"]
+        ):
+            raise IntegrityError("gate_decision does not match packet run/evaluator/gate")
 
 
 def _outcome_verdict_from_action(
@@ -734,11 +802,10 @@ def build_shared_outcome_mapping(
     protected_needles: Iterable[bytes | str] = (),
 ) -> dict[str, Any]:
     """Emit the 9-field temporary shared mapping from 00-Next-Arc until reconciled with 02."""
+    _validate_packet_decisions(packet, reviewer_decision, gate_decision)
     _check_instant(event_time, "event_time")
-    if not isinstance(room, str) or not room.strip():
-        raise IntegrityError("room must be a non-empty string")
-    if not isinstance(policy_revision, str) or not policy_revision.strip():
-        raise IntegrityError("policy_revision must be a non-empty string")
+    _check_non_empty_str(room, "room")
+    _check_non_empty_str(policy_revision, "policy_revision")
     verdict = _outcome_verdict_from_action(reviewer_decision, gate_decision)
     record: dict[str, Any] = {
         "schema": SHARED_MAPPING_SCHEMA,
@@ -822,8 +889,11 @@ def wade_outcome_from_packet(
     defect_keys: Sequence[str] = (),
 ) -> WadeOutcomeInput:
     """Project an Onoda Huddles review packet into a Thread 02 `WadeOutcomeInput` row."""
+    _validate_packet_decisions(packet, reviewer_decision, gate_decision)
     _check_huddles_id(room_id, "room_id")
     _check_instant(assigned_at, "assigned_at")
+    if cost_basis not in _COST_BASES:
+        raise IntegrityError(f"cost_basis must be one of {sorted(_COST_BASES)}; got {cost_basis!r}")
     verdict = _outcome_verdict_from_action(reviewer_decision, gate_decision)
     independently_accepted = verdict == "accepted"
     followup_status: OutcomeFollowupStatus = (
@@ -886,12 +956,58 @@ def _ratio(num: int, den: int) -> int | float:
 
 
 def _wade_row_json_schema() -> dict[str, Any]:
+    non_empty_str = {"type": "string", "minLength": 1}
+    non_neg_int = {"type": "integer", "minimum": 0}
+    instant = {
+        "type": "string",
+        "pattern": r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$",
+    }
     return {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "$id": "https://huddles.dev/schemas/analytics/wade-outcomes-row/v1.json",
         "title": "Wade verified outcomes export row",
         "type": "object",
         "additionalProperties": False,
+        "properties": {
+            "schema_version": {"const": WADE_OUTCOMES_EXPORT_SCHEMA_VERSION},
+            "objective_id": non_empty_str,
+            "assignment_id": non_empty_str,
+            "room_id": {"type": "string", "pattern": r"^[A-Za-z0-9_-]{1,128}$"},
+            "room_name": non_empty_str,
+            "task_family": non_empty_str,
+            "linkage": {"enum": ["linked", "unlinked"]},
+            "arm_id": non_empty_str,
+            "route": non_empty_str,
+            "policy_revision": non_empty_str,
+            "shadow": {"type": "boolean"},
+            "assigned_at": instant,
+            "window_start": instant,
+            "window_end": instant,
+            "attempt_count": non_neg_int,
+            "turn_attempt_count": non_neg_int,
+            "wakes_without_turn": non_neg_int,
+            "model_paths": {"type": "array", "items": {"type": "array", "items": non_empty_str}},
+            "known_spend_microdollars": non_neg_int,
+            "billed_microdollars": non_neg_int,
+            "estimated_microdollars": non_neg_int,
+            "priced_attempts": non_neg_int,
+            "unpriced_attempts": non_neg_int,
+            "assigned": {"type": "boolean"},
+            "attempted": {"type": "boolean"},
+            "finished": {"type": "boolean"},
+            "independently_accepted": {"type": "boolean"},
+            "still_valid_at_day_7": {"type": "boolean"},
+            "verdict_status": {"enum": sorted(_FINDING_STATUSES)},
+            "followup_status": {"enum": sorted(_FOLLOWUP_STATUSES)},
+            "accepted_at": instant,
+            "followup_due_at": instant,
+            "reversed_at": instant,
+            "unique_findings": non_neg_int,
+            "defect_keys": {"type": "array", "items": non_empty_str},
+            "active_human_minutes": non_neg_int,
+            "human_interventions": non_neg_int,
+            "waiting_on_human_ms": non_neg_int,
+        },
         "required": [
             "schema_version",
             "objective_id",
@@ -947,20 +1063,70 @@ def build_wade_outcomes_export(
     _check_instant(snapshot_at, "snapshot_at")
     _check_instant(as_of, "as_of")
     _check_instant(since, "since")
-    if type(followup_days) is not int or followup_days < 0:
-        raise IntegrityError("followup_days must be a non-negative int")
+    _check_non_neg_int(followup_days, "followup_days")
+    _check_bool(truncated, "truncated")
 
     rows: list[dict[str, Any]] = []
     for item in outcomes:
+        _check_non_empty_str(item.objective_id, "objective_id")
+        _check_non_empty_str(item.assignment_id, "assignment_id")
         _check_huddles_id(item.room_id, "room_id")
+        _check_non_empty_str(item.task_family, "task_family")
+        _check_non_empty_str(item.arm_id, "arm_id")
+        _check_non_empty_str(item.route, "route")
+        _check_non_empty_str(item.policy_revision, "policy_revision")
+        if item.linkage not in _LINKAGES:
+            raise IntegrityError(f"invalid linkage {item.linkage!r}")
+        if item.verdict_status not in _FINDING_STATUSES:
+            raise IntegrityError(f"invalid verdict_status {item.verdict_status!r}")
+        if item.followup_status not in _FOLLOWUP_STATUSES:
+            raise IntegrityError(f"invalid followup_status {item.followup_status!r}")
         _check_instant(item.assigned_at, "assigned_at")
+        if item.room_name is not None:
+            _check_non_empty_str(item.room_name, "room_name")
         if item.accepted_at is not None:
             _check_instant(item.accepted_at, "accepted_at")
         if item.followup_due_at is not None:
             _check_instant(item.followup_due_at, "followup_due_at")
         if item.reversed_at is not None:
             _check_instant(item.reversed_at, "reversed_at")
-        known_spend = item.billed_microdollars + item.estimated_microdollars
+
+        for b_name, b_val in (
+            ("shadow", item.shadow),
+            ("assigned", item.assigned),
+            ("attempted", item.attempted),
+            ("finished", item.finished),
+            ("independently_accepted", item.independently_accepted),
+            ("still_valid_at_day_7", item.still_valid_at_day_7),
+        ):
+            _check_bool(b_val, b_name)
+
+        attempt_count = _check_non_neg_int(item.attempt_count, "attempt_count")
+        turn_attempt_count = _check_non_neg_int(item.turn_attempt_count, "turn_attempt_count")
+        wakes_without_turn = _check_non_neg_int(item.wakes_without_turn, "wakes_without_turn")
+        billed_micro = _check_non_neg_int(item.billed_microdollars, "billed_microdollars")
+        estimated_micro = _check_non_neg_int(item.estimated_microdollars, "estimated_microdollars")
+        priced_attempts = _check_non_neg_int(item.priced_attempts, "priced_attempts")
+        unpriced_attempts = _check_non_neg_int(item.unpriced_attempts, "unpriced_attempts")
+        unique_findings = _check_non_neg_int(item.unique_findings, "unique_findings")
+        human_interventions = _check_non_neg_int(item.human_interventions, "human_interventions")
+        waiting_ms = _check_non_neg_int(item.waiting_on_human_ms, "waiting_on_human_ms")
+        if item.active_human_minutes is not None:
+            _check_non_neg_int(item.active_human_minutes, "active_human_minutes")
+        if priced_attempts + unpriced_attempts != attempt_count:
+            raise IntegrityError(
+                "priced_attempts + unpriced_attempts must equal attempt_count "
+                f"({priced_attempts} + {unpriced_attempts} != {attempt_count})"
+            )
+        if turn_attempt_count > attempt_count:
+            raise IntegrityError("turn_attempt_count cannot exceed attempt_count")
+        known_spend = _check_non_neg_int(billed_micro + estimated_micro, "known_spend_microdollars")
+        for path in item.model_paths:
+            for step in path:
+                _check_non_empty_str(step, "model_paths[]")
+        for dk in item.defect_keys:
+            _check_non_empty_str(dk, "defect_keys[]")
+
         row: dict[str, Any] = {
             "schema_version": WADE_OUTCOMES_EXPORT_SCHEMA_VERSION,
             "objective_id": item.objective_id,
@@ -973,15 +1139,15 @@ def build_wade_outcomes_export(
             "policy_revision": item.policy_revision,
             "shadow": item.shadow,
             "assigned_at": item.assigned_at,
-            "attempt_count": item.attempt_count,
-            "turn_attempt_count": item.turn_attempt_count,
-            "wakes_without_turn": item.wakes_without_turn,
+            "attempt_count": attempt_count,
+            "turn_attempt_count": turn_attempt_count,
+            "wakes_without_turn": wakes_without_turn,
             "model_paths": [list(p) for p in item.model_paths],
             "known_spend_microdollars": known_spend,
-            "billed_microdollars": item.billed_microdollars,
-            "estimated_microdollars": item.estimated_microdollars,
-            "priced_attempts": item.priced_attempts,
-            "unpriced_attempts": item.unpriced_attempts,
+            "billed_microdollars": billed_micro,
+            "estimated_microdollars": estimated_micro,
+            "priced_attempts": priced_attempts,
+            "unpriced_attempts": unpriced_attempts,
             "assigned": item.assigned,
             "attempted": item.attempted,
             "finished": item.finished,
@@ -989,10 +1155,10 @@ def build_wade_outcomes_export(
             "still_valid_at_day_7": item.still_valid_at_day_7,
             "verdict_status": item.verdict_status,
             "followup_status": item.followup_status,
-            "unique_findings": item.unique_findings,
+            "unique_findings": unique_findings,
             "defect_keys": list(item.defect_keys),
-            "human_interventions": item.human_interventions,
-            "waiting_on_human_ms": item.waiting_on_human_ms,
+            "human_interventions": human_interventions,
+            "waiting_on_human_ms": waiting_ms,
         }
         if item.room_name is not None:
             row["room_name"] = item.room_name
@@ -1018,8 +1184,15 @@ def build_wade_outcomes_export(
     unpriced_attempts = sum(r["unpriced_attempts"] for r in rows)
     wakes_without_turn = sum(r["wakes_without_turn"] for r in rows)
     turn_attempts = sum(r["turn_attempt_count"] for r in rows)
-    billed_total = sum(r["billed_microdollars"] for r in rows)
-    estimated_total = sum(r["estimated_microdollars"] for r in rows)
+    billed_total = _check_non_neg_int(
+        sum(r["billed_microdollars"] for r in rows), "billed_turn_spend_microdollars"
+    )
+    estimated_total = _check_non_neg_int(
+        sum(r["estimated_microdollars"] for r in rows), "estimated_turn_spend_microdollars"
+    )
+    total_spend = _check_non_neg_int(
+        billed_total + estimated_total, "total_turn_spend_microdollars"
+    )
 
     suppression_reasons: list[str] = []
     if unpriced_attempts > 0:
@@ -1045,7 +1218,7 @@ def build_wade_outcomes_export(
         "priced_turn_attempts": min(priced_attempts, turn_attempts),
         "billed_turn_spend_microdollars": billed_total,
         "estimated_turn_spend_microdollars": estimated_total,
-        "total_turn_spend_microdollars": billed_total + estimated_total,
+        "total_turn_spend_microdollars": total_spend,
     }
     payload = {
         "schema_version": WADE_OUTCOMES_EXPORT_SCHEMA_VERSION,

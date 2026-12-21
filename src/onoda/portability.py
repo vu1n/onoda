@@ -359,11 +359,13 @@ _ANCESTOR_WHOLE_SESSION_REASON = "ancestor-post-cut-whole-session"
 
 
 def _cut_excluded_whole_session_digests(view: _View, closure: _Closure) -> set[str]:
-    """Whole-session artifact digests belonging solely to cut ancestors (not requested roots).
+    """Whole-session artifact digests belonging solely to cut ancestors (not required inputs).
 
     An ancestor's `spool`, `broker_journal`, or `script` spans post-cut history; excluding its
     bytes from a child's portable bundle preserves the visibility cut without breaking child
-    inspection or replay.
+    inspection or replay. Never exempts any digest required by a task input, step input,
+    invocation receipt, checkpoint visible map, or evaluation output, so a tampered bundle
+    cannot forge whole-session status to hide missing execution artifacts.
     """
 
     def _desc(digest: str) -> ArtifactDescriptor | None:
@@ -380,34 +382,34 @@ def _cut_excluded_whole_session_digests(view: _View, closure: _Closure) -> set[s
     if not anc_whole:
         return set()
 
-    # Never exclude a digest that a requested root itself directly references.
-    root_ids = {r for r, cut in closure.cuts.items() if cut is None}
-    root_digests: set[str] = set()
+    # Any digest referenced as a structured input/output/visible artifact is never cut-excluded.
+    required_digests: set[str] = set()
 
-    def _collect_refs(kind: str, rec_json: dict[str, Any]) -> None:
-        for ref, _ in extract_refs(kind, rec_json):
-            if is_digest(ref):
-                root_digests.add(ref)
-            elif ref.startswith("artifact/") and is_digest(ref[9:]):
-                root_digests.add(ref[9:])
+    def _add_digest(val: Any) -> None:
+        if isinstance(val, str):
+            cand = val[9:] if val.startswith("artifact/") else val
+            if is_digest(cand):
+                required_digests.add(cand)
 
-    for rid in root_ids:
-        rrec = view.record("run", rid)
-        if isinstance(rrec, Run):
-            _collect_refs("run", rrec.to_json())
-            trec = view.record("task", rrec.task)
-            if trec is not None:
-                _collect_refs("task", trec.to_json())
-        for ev in closure.events.get(rid, ()):
-            _collect_refs("event", ev.to_json())
     for rec in closure.records.values():
-        if getattr(rec, "run_id", None) in root_ids:
-            _collect_refs(rec.kind, rec.to_json())
-            if isinstance(rec, InvocationReceipt):
-                srec = view.record("step", rec.spec_digest)
-                if srec is not None:
-                    _collect_refs("step", srec.to_json())
-    return anc_whole - root_digests
+        if isinstance(rec, InvocationReceipt):
+            for v in (*rec.inputs.values(), *rec.outputs.values()):
+                _add_digest(v)
+        elif isinstance(rec, Checkpoint):
+            for v in rec.visible.values():
+                _add_digest(v)
+            _add_digest(rec.memory_release)
+        elif isinstance(rec, StepSpec):
+            for v in rec.inputs.values():
+                _add_digest(v)
+        elif rec.kind == "task":
+            for v in rec.to_json().get("inputs", {}).values():
+                _add_digest(v)
+        elif rec.kind == "evaluation":
+            for v in rec.to_json().get("output_refs", {}).values():
+                _add_digest(v)
+
+    return anc_whole - required_digests
 
 
 # ---------------------------------------------------------------- capabilities

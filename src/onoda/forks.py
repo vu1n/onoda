@@ -475,10 +475,10 @@ class RunView:
                 for ref in e.payload_refs.values()
                 if ref not in anc_whole_hidden
             ]
-        # Seeding from the parent checkpoint reaches outputs the fork invalidated, and
-        # ancestor pre-cut events can cite whole-session traces; both stay hidden unless
-        # this run re-derived the same bytes itself.
-        hidden = (self._invalidated_refs() | anc_whole_hidden) - self._own_outputs(own)
+        # Seeding from the parent checkpoint reaches outputs the fork invalidated; those stay
+        # hidden unless this run re-derived the same bytes itself. Ancestor whole-session traces
+        # span post-cut history and remain unconditionally hidden from child RunViews.
+        hidden = (self._invalidated_refs() - self._own_outputs(own)) | anc_whole_hidden
         self.refs = self._closure(seeds) - hidden
 
     def _invalidated_refs(self) -> set[str]:
