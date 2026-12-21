@@ -53,6 +53,10 @@ store before importing, so it proves that the second store stands alone.
   refuses imported runs because it would execute tool calls; generic record inspection remains usable.
 - Agent-visible exports exclude evaluator references and secrets; redacted exports are derivatives,
   not claims of exact replay. See [evaluator isolation](../decisions/evaluator-isolation.md).
+- Forked child bundles automatically omit cut-ancestor whole-session artifacts (`spool`,
+  `broker_journal`, `script`) under reason `ancestor-post-cut-whole-session` so post-cut
+  history never crosses the visibility cut, and `import_bundle` refuses bundles that smuggle
+  those bytes or forge that omission reason.
 - No nearest-match or live fallback exists for decisions. A request digest mismatch fails closed.
 - The product's stored provenance strings (including `doc://`) are data. Their meaning is preserved
   by the [legacy identifier lookup](../decisions/README.md#legacy-identifiers).

@@ -15,11 +15,13 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from onoda.adapters.pi.ingest import run_vte_claim
 from onoda.adapters.pi.vte import _vte_jobs
 from onoda.adapters.pi.vte_audit import AuditReport, audit_claim
 from onoda.adapters.pi.vte_contract import ClaimedVte, VteClaim
 from onoda.adapters.pi.vte_review import (
     diff_vte_evaluations,
+    extract_vte_line_references,
     fork_vte_run,
     reanalyze_vte_run,
     record_synthetic_vte_run,
@@ -36,12 +38,15 @@ from onoda.huddles import (
     ProjectGate,
     SimulatedCrashError,
     build_review_packet,
+    build_shared_outcome_mapping,
+    build_wade_outcomes_export,
     deliver_with_crash_recovery,
+    wade_outcome_from_packet,
 )
-from onoda.portability import export_bundle, import_bundle
+from onoda.portability import export_bundle, import_bundle, inspect_capabilities
 from onoda.records import Evaluation
 from onoda.replay import replay_run
-from onoda.science.vte import load_vte_case, load_vte_references
+from onoda.science.vte import load_vte_case, load_vte_references, vte_case_manifests
 from onoda.store import Store
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -346,6 +351,48 @@ def run_dry_run(work_root: Path) -> dict[str, Any]:
         heldout_untouched=True,
     )
 
+    event_time = "2026-12-21T00:00:00Z"
+    child_run_rec = fresh_agent.run_record(fork_rec["run_id"])
+    shared_mapping = build_shared_outcome_mapping(
+        packet=stored_packet,
+        room=room_reloaded.room,
+        policy_revision=child_run_rec.config["decision_policy"],
+        event_time=event_time,
+        reviewer_decision=accepted,
+        gate_decision=gate_decision,
+        protected_needles=protected_needles,
+    )
+    wade_row = wade_outcome_from_packet(
+        packet=stored_packet,
+        objective_id="questdb-diazomethane-audit-dryrun",
+        assignment_id=stored_packet["run_id"],
+        room_id="questdb-audit-dryrun",
+        room_name="questdb-audit-dryrun",
+        arm_id=child_run_rec.config["variant"],
+        route="onoda:offline-synthetic-fixture",
+        policy_revision=child_run_rec.config["decision_policy"],
+        assigned_at=event_time,
+        reviewer_decision=accepted,
+        gate_decision=gate_decision,
+        shadow=True,
+        model_path=("synthetic-fixture",),
+        cost_basis="billed",
+        accepted_at=event_time,
+    )
+    wade_export = build_wade_outcomes_export(
+        [wade_row],
+        snapshot_at=event_time,
+        as_of=event_time,
+        since=event_time,
+        protected_needles=protected_needles,
+    )
+    (work_root / "shared-outcome-mapping.json").write_text(
+        json.dumps(shared_mapping, indent=2, sort_keys=True) + "\n"
+    )
+    (work_root / "wade-outcomes-export.json").write_text(
+        json.dumps(wade_export, indent=2, sort_keys=True) + "\n"
+    )
+
     return {
         "synthetic": True,
         "expected_verdicts_sha256": sha256_digest(EXPECTED_VERDICTS.read_bytes()),
@@ -376,6 +423,8 @@ def run_dry_run(work_root: Path) -> dict[str, Any]:
         "audit_report": audit_report.as_dict(),
         "verdict_diff": verdict_diff,
         "huddles_packet": stored_packet,
+        "shared_mapping": shared_mapping,
+        "wade_outcomes_export": wade_export,
         "huddles_delivery": {
             "simulated_crash_before_ack": crash_raised,
             "retry_status": retry_result.status,
@@ -393,18 +442,265 @@ def run_dry_run(work_root: Path) -> dict[str, Any]:
     }
 
 
+def run_real_run_review(
+    source_run_dir: Path,
+    *,
+    run_id: str,
+    work_root: Path,
+    reanalysis_revision: str = "4-unique-job",
+) -> dict[str, Any]:
+    """Run an offline fresh-store review of a real local VTE run without mutating the source."""
+    src_agent_orig = source_run_dir / "store"
+    src_eval_orig = source_run_dir / "evaluator"
+    if not src_agent_orig.is_dir() or not src_eval_orig.is_dir():
+        raise SystemExit(
+            f"error: {source_run_dir} must contain both 'store' and 'evaluator' subdirectories"
+        )
+    src_agent_copy = work_root / "src-agent-copy"
+    src_eval_copy = work_root / "src-eval-copy"
+    shutil.copytree(src_agent_orig, src_agent_copy)
+    shutil.copytree(src_eval_orig, src_eval_copy)
+
+    agent = Store(src_agent_copy, clock=LogicalClock())
+    ev_store = Store(src_eval_copy, clock=LogicalClock(), allowed_visibility=("evaluator",))
+    parent_run = agent.run_record(run_id)
+    case_id = parent_run.config["case_id"]
+    cases = vte_case_manifests(REPO_ROOT / "cases-dev" / "questdb")
+    case = load_vte_case(cases[case_id])
+    references = load_vte_references(case)
+    ref_bytes = (case.root / case.manifest.references.path).read_bytes()
+    protected_needles: list[bytes | str] = [ref_bytes, case.manifest.references.sha256]
+
+    parent_claim = run_vte_claim(agent, run_id)
+    if parent_claim is None:
+        raise SystemExit(f"error: run {run_id} has no recorded pi.claim")
+    claim_seqs = [e.seq for e in agent.events(run_id) if e.type == "pi.claim"]
+    first_claim_seq = min(claim_seqs)
+    pre_cps = [
+        (seq, d, cp)
+        for seq, d, cp in agent.checkpoints(run_id)
+        if seq < first_claim_seq and cp.quiescent and cp.boundary != "finalized"
+    ]
+    if not pre_cps:
+        raise SystemExit(f"error: run {run_id} has no quiescent checkpoint before pi.claim")
+    _, pre_cp_digest, _ = pre_cps[-1]
+
+    child_run_id = f"{run_id}-audit-fork"
+    fork_rec = fork_vte_run(
+        agent,
+        ev_store,
+        run_id,
+        pre_cp_digest,
+        new_run_id=child_run_id,
+        case=case,
+        new_claim=parent_claim,
+        intervention={"kind": "decision-policy-change", "to_policy": "audit-review-branch"},
+        reason="Offline fresh-store audit fork of recorded Pi VTE run",
+    )
+
+    whole_digests = [
+        d
+        for k in ("spool", "broker_journal", "script")
+        if isinstance((d := parent_run.config.get(k)), str)
+    ]
+    child_view = RunView(agent, child_run_id)
+    whole_hidden_in_view = all(not child_view.can_see(d) for d in whole_digests)
+
+    bundle_dir = work_root / "bundle"
+    manifest = export_bundle(
+        agent, [child_run_id], bundle_dir, profile="evaluator", evaluator_store=ev_store
+    )
+    bundle_digest = sha256_digest((bundle_dir / "manifest.json").read_bytes())
+
+    fresh_agent = Store(work_root / "fresh-agent", clock=LogicalClock())
+    fresh_eval = Store(
+        work_root / "fresh-eval", clock=LogicalClock(), allowed_visibility=("evaluator",)
+    )
+    import_report = import_bundle(bundle_dir, fresh_agent, evaluator_store=fresh_eval)
+    whole_excluded_on_import = all(not fresh_agent.has_object(d) for d in whole_digests)
+    replay_report = replay_run(fresh_agent, child_run_id)
+    caps = inspect_capabilities(fresh_agent, child_run_id)
+
+    reanalyzed_ev = reanalyze_vte_run(
+        fresh_agent, fresh_eval, child_run_id, case, grader_revision=reanalysis_revision
+    )
+    verdict_diff = diff_vte_evaluations(fork_rec["evaluation"], reanalyzed_ev)
+
+    audit_report = AuditReport()
+    audit_claim(
+        audit_report,
+        Store(work_root / "audit-scratch", clock=LogicalClock(), allowed_visibility=("evaluator",)),
+        run_id=child_run_id,
+        case=case,
+        references=references,
+        claim=run_vte_claim(fresh_agent, child_run_id),
+        jobs=_vte_jobs(fresh_agent, child_run_id),
+    )
+
+    line_refs = extract_vte_line_references(fresh_agent, child_run_id)
+    disputed_ids = [
+        {
+            "claim_tag": item["claim_tag"],
+            "cited_job_id": item["cited_job_id"],
+            "artifact_sha256": item["cited_artifact_sha256"],
+            "cited_line_refs": [
+                {
+                    "job_id": m["job_id"],
+                    "line": m["line"],
+                    "byte_start": m["byte_start"],
+                    "byte_end": m["byte_end"],
+                }
+                for m in item["cited_job_line_matches"]
+            ],
+            "other_job_line_refs": [
+                {
+                    "job_id": m["job_id"],
+                    "line": m["line"],
+                    "byte_start": m["byte_start"],
+                    "byte_end": m["byte_end"],
+                }
+                for m in item["other_job_line_matches"]
+            ],
+        }
+        for item in line_refs["claims"]
+        if item["disputed"]
+    ]
+    event_time = "2026-12-21T00:00:00Z"
+    child_run_rec = fresh_agent.run_record(child_run_id)
+    packet = build_review_packet(
+        objective=f"Independent fresh-store audit of real QUESTDB run {run_id} ({case_id}).",
+        run_id=child_run_id,
+        parent_run_id=run_id,
+        gate="questdb-vte-audit-gate",
+        evaluator_revision=f"{reanalyzed_ev.evaluator}@{reanalyzed_ev.evaluator_version}",
+        disputed_evidence_ids=disputed_ids,
+        costs={"agent_cost_usd": None, "currency": "USD", "live_calls": 0},
+        replay_command=f"uv run onoda replay {child_run_id} --store fresh-agent --offline",
+        bundle_digest=bundle_digest,
+        audit_summary={
+            "false_accepts": audit_report.false_accepts,
+            "other_job": audit_report.as_dict()["variants"].get("other_job"),
+            "other_job_coincident": audit_report.as_dict()["variants"].get("other_job_coincident"),
+            "verdict_diff": {
+                "accurate": (
+                    f"{verdict_diff['original']['accurate']}"
+                    f"->{verdict_diff['reanalyzed']['accurate']}"
+                )
+            },
+        },
+        operations=summarize_operations(
+            offline_replays=1, deterministic_reanalyses=1, explicit_forks=1
+        ),
+        room="local-mock://questdb-audit-real-review",
+        policy_revision=child_run_rec.config["decision_policy"],
+        event_time=event_time,
+        synthetic=fork_rec["evaluation"].metrics["synthetic"] == "true",
+        protected_needles=protected_needles,
+    )
+    room = LocalMockHuddles(
+        room="local-mock://questdb-audit-real-review",
+        state_dir=work_root / "huddles-mock",
+        protected_needles=protected_needles,
+    )
+    room.deliver(packet)
+    dd = packet["dedupe"]["digest"]
+    accepted = room.record_reviewer_action(
+        dd, reviewer="domain-reviewer-1", action="accept_audit", note="Fresh-store audit complete."
+    )
+    stored_packet = room.get_packet(dd)
+    assert stored_packet is not None
+    gate_decision = ProjectGate.evaluate_promotion(
+        packet=stored_packet,
+        reviewer_decision=accepted,
+        false_accepts=audit_report.false_accepts,
+        false_success_claims=int(fork_rec["evaluation"].metrics["false_success_claims"]),
+        controlled_comparison_complete=False,
+        heldout_untouched=True,
+    )
+    shared_mapping = build_shared_outcome_mapping(
+        packet=stored_packet,
+        room=room.room,
+        policy_revision=child_run_rec.config["decision_policy"],
+        event_time=event_time,
+        reviewer_decision=accepted,
+        gate_decision=gate_decision,
+        protected_needles=protected_needles,
+    )
+    wade_row = wade_outcome_from_packet(
+        packet=stored_packet,
+        objective_id=f"questdb-{run_id}-audit",
+        assignment_id=child_run_id,
+        room_id="questdb-audit-real-review",
+        room_name="questdb-audit-real-review",
+        arm_id=child_run_rec.config["variant"],
+        route=f"onoda:{parent_run.config.get('provider', 'recorded')}",
+        policy_revision=child_run_rec.config["decision_policy"],
+        assigned_at=event_time,
+        reviewer_decision=accepted,
+        gate_decision=gate_decision,
+        shadow=True,
+        model_path=(str(parent_run.config.get("model", "recorded")),),
+        cost_basis="unpriced",
+        accepted_at=event_time,
+    )
+    wade_export = build_wade_outcomes_export(
+        [wade_row],
+        snapshot_at=event_time,
+        as_of=event_time,
+        since=event_time,
+        protected_needles=protected_needles,
+    )
+    return {
+        "synthetic": stored_packet["synthetic"],
+        "source_run_id": run_id,
+        "child_run_id": child_run_id,
+        "manifest": manifest,
+        "bundle_digest": bundle_digest,
+        "whole_session_hidden_in_child_view": whole_hidden_in_view,
+        "whole_session_excluded_on_import": whole_excluded_on_import,
+        "import_omissions": import_report.omissions,
+        "fresh_exact_replay": import_report.exact_replay,
+        "fresh_replay_external_calls": replay_report["external_calls"],
+        "fresh_capabilities": {k: v["status"] for k, v in caps.items()},
+        "audit_report": audit_report.as_dict(),
+        "verdict_diff": verdict_diff,
+        "huddles_packet": stored_packet,
+        "shared_mapping": shared_mapping,
+        "wade_outcomes_export": wade_export,
+        "project_gate_decision": {
+            "decision": gate_decision.decision,
+            "promoted": gate_decision.promoted,
+            "reasons": list(gate_decision.reasons),
+        },
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Offline QUESTDB VTE audit + Huddles dry run")
     parser.add_argument("--out-dir", type=Path, help="Optional directory to keep outputs")
+    parser.add_argument(
+        "--source-run-dir",
+        type=Path,
+        help="Optional local run directory (containing store/ and evaluator/) for real-run review",
+    )
+    parser.add_argument("--run-id", help="Run id inside --source-run-dir (required with it)")
     args = parser.parse_args(argv)
+    if (args.source_run_dir is None) != (args.run_id is None):
+        raise SystemExit("error: --source-run-dir and --run-id must be given together")
+
+    def _exec(work_dir: Path) -> dict[str, Any]:
+        if args.source_run_dir is not None:
+            return run_real_run_review(args.source_run_dir, run_id=args.run_id, work_root=work_dir)
+        return run_dry_run(work_dir)
+
     if args.out_dir is not None:
         if args.out_dir.exists() and any(args.out_dir.iterdir()):
             raise SystemExit(f"error: --out-dir {args.out_dir} must be empty or absent")
         args.out_dir.mkdir(parents=True, exist_ok=True)
-        result = run_dry_run(args.out_dir)
+        result = _exec(args.out_dir)
     else:
         with tempfile.TemporaryDirectory(prefix="onoda-huddles-dryrun-") as tmp:
-            result = run_dry_run(Path(tmp))
+            result = _exec(Path(tmp))
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0
 

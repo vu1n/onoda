@@ -64,3 +64,6 @@ judgments in a separate evaluator store. The demo constructs all declarations fo
   never silently zero. See [record integrity](../decisions/record-integrity.md).
 - Memory from a sibling that saw beyond the branch cut is rejected (`test_forks.py`), even
   when that sibling's lesson sounds useful.
+- `RunView` excludes ancestor whole-session artifacts (`spool`, `broker_journal`, `script`,
+  or `pi-spool`/`broker-journal` labeled objects) across a fork's `visibility_cut`, while the
+  parent retains full visibility of its own history.

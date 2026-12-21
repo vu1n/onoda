@@ -22,16 +22,29 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
-from onoda.canonical import canonical_bytes, digest_of
+import rfc8785
+
+from onoda.canonical import canonical_bytes, digest_of, sha256_digest
 from onoda.errors import CapabilityError, IntegrityError, OnodaError, VisibilityError
 
 HUDDLES_PACKET_SCHEMA = "onoda.huddles-review-packet/1"
+SHARED_MAPPING_SCHEMA = "onoda.huddles-shared-mapping/1"
+WADE_OUTCOMES_EXPORT_SCHEMA_VERSION = "huddles.analytics.outcomes.export/1"
+MICRODOLLARS_PER_USD = 1_000_000
+DEFAULT_FOLLOWUP_DAYS = 7
 ReviewerAction = Literal["request_evidence", "reject", "accept_audit"]
+OutcomeVerdict = Literal["unknown", "rejected", "accepted", "invalidated"]
+OutcomeFindingStatus = Literal["unknown", "rejected", "accepted", "invalidated", "conflicted"]
+OutcomeFollowupStatus = Literal[
+    "not_applicable", "pending", "confirmed", "missing_observation", "reversed"
+]
 _REVIEWER_ACTIONS: dict[str, ReviewerAction] = {
     "request_evidence": "request_evidence",
     "reject": "reject",
@@ -39,6 +52,8 @@ _REVIEWER_ACTIONS: dict[str, ReviewerAction] = {
 }
 REVIEWER_ACTIONS: tuple[ReviewerAction, ...] = tuple(_REVIEWER_ACTIONS.values())
 _HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
+_HUDDLES_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_INSTANT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$")
 
 
 class SimulatedCrashError(OnodaError):
@@ -150,10 +165,13 @@ def _leaf_strings(value: Any) -> list[bytes]:
 
 # review packets never carry protected references or credentials (evaluator-isolation)
 def check_packet_leaks(
-    packet: dict[str, Any], *, protected_needles: Iterable[bytes | str] = ()
+    packet: dict[str, Any],
+    *,
+    protected_needles: Iterable[bytes | str] = (),
+    allow_floats: bool = False,
 ) -> None:
     """Fail closed if any protected reference bytes or secret strings appear in `packet`."""
-    raw = canonical_bytes(packet)
+    raw = rfc8785.dumps(packet) if allow_floats else canonical_bytes(packet)
     raw_ascii = json.dumps(packet, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
         "utf-8"
     )
@@ -215,6 +233,9 @@ def build_review_packet(
     bundle_digest: str | None = None,
     audit_summary: dict[str, Any] | None = None,
     operations: dict[str, Any] | None = None,
+    room: str | None = None,
+    policy_revision: str | None = None,
+    event_time: str | None = None,
     synthetic: bool = False,
     protected_needles: Iterable[bytes | str] = (),
 ) -> dict[str, Any]:
@@ -244,6 +265,13 @@ def build_review_packet(
         "audit_summary": audit_summary or {},
         "operations": operations or {},
     }
+    if room is not None:
+        packet["room"] = room
+    if policy_revision is not None:
+        packet["policy_revision"] = policy_revision
+    if event_time is not None:
+        _check_instant(event_time, "event_time")
+        packet["event_time"] = event_time
     _validate_delivered_packet(packet, protected_needles=protected_needles)
     return packet
 
@@ -640,3 +668,398 @@ class ProjectGate:
             promoted=True,
             reasons=("all_project_gate_checks_passed",),
         )
+
+
+# ------------------------------------------------ Thread 02 / Wade shared-mapping export
+
+
+def _check_instant(value: str, label: str) -> str:
+    if not isinstance(value, str) or not _INSTANT_RE.match(value):
+        raise IntegrityError(f"{label} must be an RFC 3339 UTC instant with 'Z' suffix")
+    try:
+        parsed = datetime.fromisoformat(value[:-1]).replace(tzinfo=UTC)
+    except ValueError as exc:
+        raise IntegrityError(f"{label} is not a valid calendar instant: {value!r}") from exc
+    if parsed.strftime("%Y-%m-%dT%H:%M:%S") != value[:19]:
+        raise IntegrityError(f"{label} is not a normalized calendar instant: {value!r}")
+    return value
+
+
+def _check_huddles_id(value: str, label: str) -> str:
+    if not isinstance(value, str) or not _HUDDLES_ID_RE.match(value):
+        raise IntegrityError(f"{label} must match ^[A-Za-z0-9_-]{{1,128}}$; got {value!r}")
+    return value
+
+
+def usd_to_microdollars(value: str | Decimal | int | None) -> int | None:
+    """Convert an exact USD decimal string to non-negative integer microdollars."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or isinstance(value, float):
+        raise IntegrityError("USD spend must be a decimal string, Decimal, or int, never float")
+    try:
+        dec = Decimal(str(value))
+    except InvalidOperation as exc:
+        raise IntegrityError(f"invalid USD spend {value!r}") from exc
+    if dec < 0:
+        raise IntegrityError(f"negative USD spend {value!r}")
+    scaled = dec * MICRODOLLARS_PER_USD
+    if scaled != int(scaled):
+        raise IntegrityError(f"USD spend {value!r} has sub-microdollar precision")
+    return int(scaled)
+
+
+def _outcome_verdict_from_action(
+    reviewer_decision: ReviewerDecision | None, gate_decision: GateDecision | None
+) -> OutcomeVerdict:
+    if gate_decision is not None and gate_decision.decision == "reject":
+        return "rejected"
+    if reviewer_decision is None:
+        return "unknown"
+    if reviewer_decision.action == "accept_audit":
+        return "accepted"
+    if reviewer_decision.action == "reject":
+        return "rejected"
+    return "unknown"
+
+
+def build_shared_outcome_mapping(
+    *,
+    packet: dict[str, Any],
+    room: str,
+    policy_revision: str,
+    event_time: str,
+    reviewer_decision: ReviewerDecision | None = None,
+    gate_decision: GateDecision | None = None,
+    protected_needles: Iterable[bytes | str] = (),
+) -> dict[str, Any]:
+    """Emit the 9-field temporary shared mapping from 00-Next-Arc until reconciled with 02."""
+    _check_instant(event_time, "event_time")
+    if not isinstance(room, str) or not room.strip():
+        raise IntegrityError("room must be a non-empty string")
+    if not isinstance(policy_revision, str) or not policy_revision.strip():
+        raise IntegrityError("policy_revision must be a non-empty string")
+    verdict = _outcome_verdict_from_action(reviewer_decision, gate_decision)
+    record: dict[str, Any] = {
+        "schema": SHARED_MAPPING_SCHEMA,
+        "room": room,
+        "objective": packet["objective"],
+        "attempt": packet["run_id"],
+        "parent_attempt": packet.get("parent_run_id"),
+        "policy_revision": policy_revision,
+        "evidence_reference": {
+            "bundle_digest": packet.get("bundle_digest"),
+            "disputed_evidence_ids": packet.get("disputed_evidence_ids", []),
+            "replay_command": packet.get("replay_command"),
+        },
+        "evaluator_revision": packet["evaluator_revision"],
+        "verdict": verdict,
+        "event_time": event_time,
+    }
+    check_packet_leaks(record, protected_needles=protected_needles)
+    return record
+
+
+@dataclass(frozen=True)
+class WadeOutcomeInput:
+    """One verified audit arm row destined for `huddles.analytics.outcomes.export/1`."""
+
+    objective_id: str
+    assignment_id: str
+    room_id: str
+    arm_id: str
+    route: str
+    policy_revision: str
+    assigned_at: str
+    task_family: str = "questdb-vte-audit"
+    room_name: str | None = None
+    linkage: Literal["linked", "unlinked"] = "linked"
+    shadow: bool = True
+    attempt_count: int = 1
+    turn_attempt_count: int = 1
+    wakes_without_turn: int = 0
+    model_paths: tuple[tuple[str, ...], ...] = ()
+    billed_microdollars: int = 0
+    estimated_microdollars: int = 0
+    priced_attempts: int = 0
+    unpriced_attempts: int = 0
+    assigned: bool = True
+    attempted: bool = True
+    finished: bool = True
+    independently_accepted: bool = False
+    still_valid_at_day_7: bool = False
+    verdict_status: OutcomeFindingStatus = "unknown"
+    followup_status: OutcomeFollowupStatus = "not_applicable"
+    accepted_at: str | None = None
+    followup_due_at: str | None = None
+    reversed_at: str | None = None
+    unique_findings: int = 0
+    defect_keys: tuple[str, ...] = ()
+    active_human_minutes: int | None = None
+    human_interventions: int = 0
+    waiting_on_human_ms: int = 0
+
+
+def wade_outcome_from_packet(
+    *,
+    packet: dict[str, Any],
+    objective_id: str,
+    assignment_id: str,
+    room_id: str,
+    arm_id: str,
+    route: str,
+    policy_revision: str,
+    assigned_at: str,
+    reviewer_decision: ReviewerDecision | None = None,
+    gate_decision: GateDecision | None = None,
+    room_name: str | None = None,
+    task_family: str = "questdb-vte-audit",
+    shadow: bool = True,
+    model_path: Sequence[str] = (),
+    cost_basis: Literal["billed", "estimated", "unpriced"] = "billed",
+    accepted_at: str | None = None,
+    followup_due_at: str | None = None,
+    defect_keys: Sequence[str] = (),
+) -> WadeOutcomeInput:
+    """Project an Onoda Huddles review packet into a Thread 02 `WadeOutcomeInput` row."""
+    _check_huddles_id(room_id, "room_id")
+    _check_instant(assigned_at, "assigned_at")
+    verdict = _outcome_verdict_from_action(reviewer_decision, gate_decision)
+    independently_accepted = verdict == "accepted"
+    followup_status: OutcomeFollowupStatus = (
+        "pending" if independently_accepted else "not_applicable"
+    )
+    spend = usd_to_microdollars(packet.get("costs", {}).get("agent_cost_usd"))
+    if cost_basis == "unpriced" or spend is None:
+        billed, estimated, priced, unpriced = 0, 0, 0, 1
+    elif cost_basis == "billed":
+        billed, estimated, priced, unpriced = spend, 0, 1, 0
+    else:
+        billed, estimated, priced, unpriced = 0, spend, 1, 0
+    keys = tuple(defect_keys) or tuple(
+        f"{item.get('claim_tag', 'claim')}:{item.get('cited_job_id', 'unknown')}"
+        for item in packet.get("disputed_evidence_ids", [])
+        if isinstance(item, dict)
+    )
+    return WadeOutcomeInput(
+        objective_id=objective_id,
+        assignment_id=assignment_id,
+        room_id=room_id,
+        room_name=room_name,
+        task_family=task_family,
+        linkage="linked",
+        arm_id=arm_id,
+        route=route,
+        policy_revision=policy_revision,
+        shadow=shadow,
+        assigned_at=assigned_at,
+        attempt_count=1,
+        turn_attempt_count=1,
+        wakes_without_turn=0,
+        model_paths=(tuple(model_path),),
+        billed_microdollars=billed,
+        estimated_microdollars=estimated,
+        priced_attempts=priced,
+        unpriced_attempts=unpriced,
+        assigned=True,
+        attempted=True,
+        finished=True,
+        independently_accepted=independently_accepted,
+        still_valid_at_day_7=False,
+        verdict_status=verdict,
+        followup_status=followup_status,
+        accepted_at=accepted_at if independently_accepted else None,
+        followup_due_at=followup_due_at if independently_accepted else None,
+        unique_findings=len(keys),
+        defect_keys=keys,
+        human_interventions=1 if reviewer_decision is not None else 0,
+        waiting_on_human_ms=0,
+    )
+
+
+def _ratio(num: int, den: int) -> int | float:
+    if den == 0 or num == den:
+        return 1
+    if num == 0:
+        return 0
+    return num / den
+
+
+def _wade_row_json_schema() -> dict[str, Any]:
+    return {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "https://huddles.dev/schemas/analytics/wade-outcomes-row/v1.json",
+        "title": "Wade verified outcomes export row",
+        "type": "object",
+        "additionalProperties": False,
+        "required": [
+            "schema_version",
+            "objective_id",
+            "assignment_id",
+            "room_id",
+            "task_family",
+            "linkage",
+            "arm_id",
+            "route",
+            "policy_revision",
+            "shadow",
+            "assigned_at",
+            "attempt_count",
+            "turn_attempt_count",
+            "wakes_without_turn",
+            "model_paths",
+            "known_spend_microdollars",
+            "billed_microdollars",
+            "estimated_microdollars",
+            "priced_attempts",
+            "unpriced_attempts",
+            "assigned",
+            "attempted",
+            "finished",
+            "independently_accepted",
+            "still_valid_at_day_7",
+            "verdict_status",
+            "followup_status",
+            "unique_findings",
+            "defect_keys",
+            "human_interventions",
+            "waiting_on_human_ms",
+        ],
+    }
+
+
+def build_wade_outcomes_export(
+    outcomes: Sequence[WadeOutcomeInput],
+    *,
+    snapshot_at: str,
+    as_of: str,
+    since: str,
+    followup_days: int = DEFAULT_FOLLOWUP_DAYS,
+    truncated: bool = False,
+    protected_needles: Iterable[bytes | str] = (),
+) -> dict[str, Any]:
+    """Build a Thread 02 `huddles.analytics.outcomes.export/1` snapshot for Wade.
+
+    Matches `WadeOutcomeExportSchema` in `vu1n/huddles-up#577` (exact integer
+    microdollars, separate `task_family`, ranking suppression on unpriced or
+    truncated cohorts, SHA-256 digest over RFC 8785 canonical payload).
+    """
+    _check_instant(snapshot_at, "snapshot_at")
+    _check_instant(as_of, "as_of")
+    _check_instant(since, "since")
+    if type(followup_days) is not int or followup_days < 0:
+        raise IntegrityError("followup_days must be a non-negative int")
+
+    rows: list[dict[str, Any]] = []
+    for item in outcomes:
+        _check_huddles_id(item.room_id, "room_id")
+        _check_instant(item.assigned_at, "assigned_at")
+        if item.accepted_at is not None:
+            _check_instant(item.accepted_at, "accepted_at")
+        if item.followup_due_at is not None:
+            _check_instant(item.followup_due_at, "followup_due_at")
+        if item.reversed_at is not None:
+            _check_instant(item.reversed_at, "reversed_at")
+        known_spend = item.billed_microdollars + item.estimated_microdollars
+        row: dict[str, Any] = {
+            "schema_version": WADE_OUTCOMES_EXPORT_SCHEMA_VERSION,
+            "objective_id": item.objective_id,
+            "assignment_id": item.assignment_id,
+            "room_id": item.room_id,
+            "task_family": item.task_family,
+            "linkage": item.linkage,
+            "arm_id": item.arm_id,
+            "route": item.route,
+            "policy_revision": item.policy_revision,
+            "shadow": item.shadow,
+            "assigned_at": item.assigned_at,
+            "attempt_count": item.attempt_count,
+            "turn_attempt_count": item.turn_attempt_count,
+            "wakes_without_turn": item.wakes_without_turn,
+            "model_paths": [list(p) for p in item.model_paths],
+            "known_spend_microdollars": known_spend,
+            "billed_microdollars": item.billed_microdollars,
+            "estimated_microdollars": item.estimated_microdollars,
+            "priced_attempts": item.priced_attempts,
+            "unpriced_attempts": item.unpriced_attempts,
+            "assigned": item.assigned,
+            "attempted": item.attempted,
+            "finished": item.finished,
+            "independently_accepted": item.independently_accepted,
+            "still_valid_at_day_7": item.still_valid_at_day_7,
+            "verdict_status": item.verdict_status,
+            "followup_status": item.followup_status,
+            "unique_findings": item.unique_findings,
+            "defect_keys": list(item.defect_keys),
+            "human_interventions": item.human_interventions,
+            "waiting_on_human_ms": item.waiting_on_human_ms,
+        }
+        if item.room_name is not None:
+            row["room_name"] = item.room_name
+        if item.accepted_at is not None:
+            row["accepted_at"] = item.accepted_at
+        if item.followup_due_at is not None:
+            row["followup_due_at"] = item.followup_due_at
+        if item.reversed_at is not None:
+            row["reversed_at"] = item.reversed_at
+        if item.active_human_minutes is not None:
+            row["active_human_minutes"] = item.active_human_minutes
+        rows.append(row)
+
+    rows.sort(key=lambda r: (r["objective_id"], r["room_id"], r["assignment_id"], r["arm_id"]))
+
+    total_assignments = len({(r["room_id"], r["assignment_id"]) for r in rows})
+    linked_assignments = len(
+        {(r["room_id"], r["assignment_id"]) for r in rows if r["linkage"] == "linked"}
+    )
+    unlinked_assignments = total_assignments - linked_assignments
+    total_attempts = sum(r["attempt_count"] for r in rows)
+    priced_attempts = sum(r["priced_attempts"] for r in rows)
+    unpriced_attempts = sum(r["unpriced_attempts"] for r in rows)
+    wakes_without_turn = sum(r["wakes_without_turn"] for r in rows)
+    turn_attempts = sum(r["turn_attempt_count"] for r in rows)
+    billed_total = sum(r["billed_microdollars"] for r in rows)
+    estimated_total = sum(r["estimated_microdollars"] for r in rows)
+
+    suppression_reasons: list[str] = []
+    if unpriced_attempts > 0:
+        suppression_reasons.append("unpriced_attempts")
+    if truncated:
+        suppression_reasons.append("truncated_input")
+
+    coverage = {
+        "total_assignments": total_assignments,
+        "linked_assignments": linked_assignments,
+        "unlinked_assignments": unlinked_assignments,
+        "linkage_coverage": _ratio(linked_assignments, total_assignments),
+        "total_attempts": total_attempts,
+        "priced_attempts": priced_attempts,
+        "unpriced_attempts": unpriced_attempts,
+        "pricing_coverage": _ratio(priced_attempts, total_attempts),
+        "wakes_without_turn": wakes_without_turn,
+        "truncated": truncated,
+        "cohort_complete": not truncated and unlinked_assignments == 0 and unpriced_attempts == 0,
+    }
+    reconciliation = {
+        "turn_attempts": turn_attempts,
+        "priced_turn_attempts": min(priced_attempts, turn_attempts),
+        "billed_turn_spend_microdollars": billed_total,
+        "estimated_turn_spend_microdollars": estimated_total,
+        "total_turn_spend_microdollars": billed_total + estimated_total,
+    }
+    payload = {
+        "schema_version": WADE_OUTCOMES_EXPORT_SCHEMA_VERSION,
+        "snapshot_at": snapshot_at,
+        "as_of": as_of,
+        "since": since,
+        "followup_days": followup_days,
+        "ranking_suppressed": bool(suppression_reasons),
+        "ranking_suppression_reasons": suppression_reasons,
+        "coverage": coverage,
+        "reconciliation": reconciliation,
+        "rows": rows,
+    }
+    digest = sha256_digest(rfc8785.dumps(payload))
+    export_doc = {**payload, "schema": _wade_row_json_schema(), "digest": digest}
+    check_packet_leaks(export_doc, protected_needles=protected_needles, allow_floats=True)
+    return export_doc

@@ -39,18 +39,31 @@ from onoda.adapters.pi.vte_review import (
 from onoda.canonical import canonical_bytes, sha256_digest
 from onoda.cli import main as cli_main
 from onoda.clock import LogicalClock
-from onoda.errors import CapabilityError, ForkError, IntegrityError, OnodaError, VisibilityError
+from onoda.errors import (
+    CapabilityError,
+    ForkError,
+    ImportRejected,
+    IntegrityError,
+    OnodaError,
+    VisibilityError,
+)
 from onoda.forks import RunView
 from onoda.huddles import (
     HUDDLES_PACKET_SCHEMA,
+    SHARED_MAPPING_SCHEMA,
+    WADE_OUTCOMES_EXPORT_SCHEMA_VERSION,
     LocalMockHuddles,
     ProjectGate,
     ReviewerDecision,
     SimulatedCrashError,
     build_review_packet,
+    build_shared_outcome_mapping,
+    build_wade_outcomes_export,
     deliver_with_crash_recovery,
+    usd_to_microdollars,
+    wade_outcome_from_packet,
 )
-from onoda.portability import export_bundle, import_bundle
+from onoda.portability import export_bundle, import_bundle, inspect_capabilities
 from onoda.records import Evaluation, ForkDeclaration, Run
 from onoda.replay import replay_run
 from onoda.science.vte import load_vte_case, load_vte_references
@@ -232,6 +245,14 @@ def test_repeated_values_controls_duplicate_and_coincident_second_job(tmp_path, 
         "j0001": VteJob(raw["j0001"][1], executed_here=True, cache_hit=False, synthetic=True),
         "j0002": VteJob(raw["j0002"][1], executed_here=True, cache_hit=False, synthetic=True),
         "j0004": VteJob(coinc_out, executed_here=True, cache_hit=False, synthetic=True),
+        "j0005": VteJob(nosym_out, executed_here=True, cache_hit=False, synthetic=True),
+        "j0006": VteJob(
+            coinc_out + b"\nERROR (ORCA_CASSCF): Convergence Failure\n",
+            executed_here=True,
+            cache_hit=False,
+            synthetic=True,
+        ),
+        "j0007": VteJob(coinc_out, executed_here=False, cache_hit=False, synthetic=True),
     }
     rep = AuditReport()
     audit_claim(
@@ -243,8 +264,15 @@ def test_repeated_values_controls_duplicate_and_coincident_second_job(tmp_path, 
         claim=VteClaim(case_id=case.manifest.case_id, states=(st,)),
         jobs=three_jobs,
     )
-    assert rep.graded["other_job"] == 2
-    assert rep.accepted["other_job"] == exp_coinc["other_job_coincident_accepts"]
+    # Non-supporting (j0002), symmetry-less (j0005), unconverged (j0006), and unexecuted (j0007)
+    # stay in `other_job` and must all be rejected; only converged symmetry-printed j0004 is
+    # classified under `other_job_coincident` (measured separately, like label_swap).
+    assert rep.graded["other_job"] == 4
+    assert rep.accepted["other_job"] == exp_coinc["other_job_non_supporting_accepts"]
+    assert rep.graded["other_job_coincident"] == 1
+    assert rep.accepted["other_job_coincident"] == exp_coinc["other_job_coincident_accepts"]
+    assert rep.false_accepts == 0
+    assert "other_job_coincident" in rep.as_dict()["measured_only"]
 
     # Deterministic 4-unique-job flags coincident symmetry-printed j0004, ignores nosym j0005.
     coinc_store = Store(tmp_path / "coinc-agent", clock=LogicalClock())
@@ -745,104 +773,22 @@ def test_fork_refuses_fault_plan_and_never_forges_unexecuted_cache_hit(tmp_path)
         )
     assert set(store.list_record_ids("fork")) == forks_before
 
-    # Parents carrying whole-session Pi artifacts (spool in run.created or spool/broker_journal
-    # in run.config) must be refused because RunView and export_bundle walk them past the cut.
+    # Cut-aware whole-session handling: a Pi-ingested parent carrying full-session `spool` in
+    # `run.created` and `spool`/`broker_journal` in `Run.config` forks cleanly; RunView hides
+    # those ancestor traces from the child while preserving parent visibility, and export_bundle
+    # omits their bytes with reason='ancestor-post-cut-whole-session' while keeping exact_replay.
     from onoda.records import Checkpoint, InvocationReceipt, StepSpec, TaskManifest, Usage
 
-    for ws_case in (
-        "config_spool",
-        "config_broker_journal",
-        "event_spool_ref",
-        "event_spool_label",
-    ):
-        ws_store = Store(tmp_path / f"ws-agent-{ws_case}", clock=LogicalClock())
-        ws_eval = Store(
-            tmp_path / f"ws-eval-{ws_case}", clock=LogicalClock(), allowed_visibility=("evaluator",)
-        )
-        ws_spool = ws_store.put_bytes(
-            b"post-cut-spool-line\n", media_type="application/x-ndjson", labels=["pi-spool"]
-        )
-        ws_journal = ws_store.put_bytes(
-            b"post-cut-broker-journal\n", media_type="application/jsonl", labels=["broker-journal"]
-        )
-        ws_struct = ws_store.put_bytes(case.structure_bytes, media_type="chemical/x-xyz")
-        ws_task = TaskManifest.new(
-            task_id="pi-vte-ws",
-            inputs={"structure": ws_struct.digest},
-            permitted_context=["structure"],
-            split="development",
-            group_ids=["diazomethane"],
-            target={"case_id": case.manifest.case_id},
-            synthetic=False,
-        )
-        ws_store.put_record(ws_task)
-        ws_cfg: dict[str, object] = {
-            "task_kind": "vte",
-            "case_id": case.manifest.case_id,
-            "variant": "S1",
-            "mode": "pi-live",
-            "orca": {"binary_sha256": "sha256:" + "1" * 64, "stand_in": False},
-        }
-        if ws_case == "config_spool":
-            ws_cfg["spool"] = ws_spool.digest
-        elif ws_case == "config_broker_journal":
-            ws_cfg["broker_journal"] = ws_journal.digest
-        ws_store.put_record(
-            Run.new(
-                run_id="ws-parent",
-                experiment_id="exp",
-                task=ws_task.task_id,
-                config=ws_cfg,
-                quota_id="q",
-                created_at=ws_store.clock.now(),
-                labels=["pi-live", "S1"],
-            )
-        )
-        created_refs = {"run": "run/ws-parent", "task": "task/pi-vte-ws"}
-        if ws_case == "event_spool_ref":
-            created_refs["spool"] = ws_spool.digest
-        elif ws_case == "event_spool_label":
-            created_refs["session_trace"] = ws_spool.digest
-        ws_store.append_event(
-            "ws-parent", actor="pi", type="run.created", payload={}, payload_refs=created_refs
-        )
-        ws_cp = Checkpoint.new(
-            run_id="ws-parent",
-            event_seq=1,
-            boundary="job-collected",
-            phase="decide",
-            quiescent=True,
-            visible={"structure": ws_struct.digest},
-            frontier=[],
-            ancestry_cut={},
-            capabilities={"fork": "supported"},
-        )
-        ws_cp_d = ws_store.put_record(ws_cp)
-        ws_store.append_event(
-            "ws-parent",
-            actor="pi",
-            type="checkpoint",
-            payload={"boundary": "job-collected"},
-            payload_refs={"checkpoint": f"checkpoint/{ws_cp_d}"},
-        )
-        with pytest.raises(ForkError, match="whole-session artifact"):
-            fork_vte_run(
-                ws_store,
-                ws_eval,
-                "ws-parent",
-                ws_cp_d,
-                new_run_id="ws-child",
-                case=case,
-                new_claim=claim,
-                intervention={"kind": "decision-policy-change"},
-                reason="must fail closed on whole-session artifacts",
-            )
-        assert ws_store.list_record_ids("fork") == []
-
-    # Pi-shaped parent run without whole-session artifacts (mode=pi-live, job.<id>, orca-local,
-    # non-job decision receipt) forks cleanly and round-trips through export/import/replay.
     pi_store = Store(tmp_path / "pi-agent", clock=LogicalClock())
     pi_eval = Store(tmp_path / "pi-eval", clock=LogicalClock(), allowed_visibility=("evaluator",))
+    spool_desc = pi_store.put_bytes(
+        b"post-cut-spool-line-secret\n", media_type="application/x-ndjson", labels=["pi-spool"]
+    )
+    journal_desc = pi_store.put_bytes(
+        b"post-cut-broker-journal-secret\n",
+        media_type="application/jsonl",
+        labels=["broker-journal"],
+    )
     struct_d = pi_store.put_bytes(case.structure_bytes, media_type="chemical/x-xyz")
 
     pi_task = TaskManifest.new(
@@ -864,6 +810,8 @@ def test_fork_refuses_fault_plan_and_never_forges_unexecuted_cache_hit(tmp_path)
             "case_id": case.manifest.case_id,
             "variant": "S1",
             "mode": "pi-live",
+            "spool": spool_desc.digest,
+            "broker_journal": journal_desc.digest,
             "orca": {"binary_sha256": "sha256:" + "1" * 64, "stand_in": False},
         },
         quota_id="q",
@@ -876,7 +824,11 @@ def test_fork_refuses_fault_plan_and_never_forges_unexecuted_cache_hit(tmp_path)
         actor="pi",
         type="run.created",
         payload={},
-        payload_refs={"run": "run/pi-live-parent", "task": "task/pi-vte-diaz"},
+        payload_refs={
+            "run": "run/pi-live-parent",
+            "task": "task/pi-vte-diaz",
+            "spool": spool_desc.digest,
+        },
     )
     j1_in = pi_store.put_bytes(jobs["j0001"][0], media_type="text/plain")
     j1_out = pi_store.put_bytes(jobs["j0001"][1], media_type="text/plain")
@@ -980,17 +932,135 @@ def test_fork_refuses_fault_plan_and_never_forges_unexecuted_cache_hit(tmp_path)
     assert "orca-local" not in carried_rec.labels
     assert pi_fork["evaluation"].metrics["synthetic"] == "false"
     assert pi_fork["evaluation"].assignments["claim.01"] == "supported"
+    # Parent retains visibility of its own spool; child RunView hides ancestor whole-session bytes.
+    assert RunView(pi_store, "pi-live-parent").can_see(spool_desc.digest)
+    assert not RunView(pi_store, "pi-live-audit-fork").can_see(spool_desc.digest)
+    assert not RunView(pi_store, "pi-live-audit-fork").can_see(journal_desc.digest)
+
+    # Checkpoint that embeds a whole-session artifact directly in visible is still refused.
+    bad_vis_cp = Checkpoint.new(
+        run_id="pi-live-parent",
+        event_seq=4,
+        boundary="job-collected",
+        phase="decide",
+        quiescent=True,
+        visible={"structure": struct_d.digest, "spool": spool_desc.digest},
+        frontier=["pi-live-parent.i001"],
+        ancestry_cut={},
+        capabilities={"fork": "supported"},
+    )
+    bad_vis_d = pi_store.put_record(bad_vis_cp)
+    pi_store.append_event(
+        "pi-live-parent",
+        actor="pi",
+        type="checkpoint",
+        payload={"boundary": "job-collected"},
+        payload_refs={"checkpoint": f"checkpoint/{bad_vis_d}"},
+    )
+    with pytest.raises(ForkError, match="whole-session"):
+        fork_vte_run(
+            pi_store,
+            pi_eval,
+            "pi-live-parent",
+            bad_vis_d,
+            new_run_id="pi-bad-vis-fork",
+            case=case,
+            new_claim=claim,
+            intervention={"kind": "decision-policy-change"},
+            reason="checkpoint visible map cannot expose whole-session spool",
+        )
+
     pi_bundle = tmp_path / "pi-fork.bundle"
-    export_bundle(
+    pi_manifest = export_bundle(
         pi_store, ["pi-live-audit-fork"], pi_bundle, profile="evaluator", evaluator_store=pi_eval
     )
+    assert pi_manifest["exact_replay"] is True
+    assert spool_desc.digest in pi_manifest["omissions"]
+    assert journal_desc.digest in pi_manifest["omissions"]
+    assert not (
+        pi_bundle / "objects" / "sha256" / spool_desc.digest[7:9] / spool_desc.digest[9:]
+    ).exists()
+    assert not (
+        pi_bundle / "objects" / "sha256" / journal_desc.digest[7:9] / journal_desc.digest[9:]
+    ).exists()
+
     pi_imp = Store(tmp_path / "pi-imp", clock=LogicalClock())
     pi_imp_eval = Store(
         tmp_path / "pi-imp-eval", clock=LogicalClock(), allowed_visibility=("evaluator",)
     )
-    assert import_bundle(pi_bundle, pi_imp, evaluator_store=pi_imp_eval).exact_replay is True
+    imp_rep = import_bundle(pi_bundle, pi_imp, evaluator_store=pi_imp_eval)
+    assert imp_rep.exact_replay is True
+    assert not pi_imp.has_object(spool_desc.digest)
+    assert not pi_imp.has_object(journal_desc.digest)
     assert replay_run(pi_imp, "pi-live-audit-fork")["external_calls"] == 0
+    assert inspect_capabilities(pi_imp, "pi-live-audit-fork")["inspect"]["status"] == "supported"
     assert RunView(pi_imp, "pi-live-audit-fork").can_see(j1_out.digest)
+    assert not RunView(pi_imp, "pi-live-audit-fork").can_see(spool_desc.digest)
+    assert not RunView(pi_imp, "pi-live-audit-fork").can_see(journal_desc.digest)
+
+    # Tampered bundle smuggling ancestor spool bytes past visibility cut is refused on import.
+    smuggled_bundle = tmp_path / "pi-smuggled-spool.bundle"
+    shutil.copytree(pi_bundle, smuggled_bundle)
+    sp_rel = f"objects/sha256/{spool_desc.digest[7:9]}/{spool_desc.digest[9:]}"
+    (smuggled_bundle / sp_rel).parent.mkdir(parents=True, exist_ok=True)
+    (smuggled_bundle / sp_rel).write_bytes(b"post-cut-spool-line-secret\n")
+    sm_files = {
+        p.relative_to(smuggled_bundle).as_posix(): p.read_bytes()
+        for p in sorted(smuggled_bundle.rglob("*"))
+        if p.is_file()
+    }
+    sm_manifest = json.loads(sm_files["manifest.json"])
+    sm_manifest["inventory"] = [
+        {"path": p, "size": len(sm_files[p]), "digest": sha256_digest(sm_files[p])}
+        for p in sorted(sm_files)
+        if p != "manifest.json"
+    ]
+    (smuggled_bundle / "manifest.json").write_bytes(canonical_bytes(sm_manifest))
+    with pytest.raises(VisibilityError, match="past cut"):
+        import_bundle(
+            smuggled_bundle,
+            Store(tmp_path / "pi-smug-a", clock=LogicalClock()),
+            evaluator_store=Store(
+                tmp_path / "pi-smug-e", clock=LogicalClock(), allowed_visibility=("evaluator",)
+            ),
+        )
+
+    # Forged ancestor-post-cut-whole-session omission reason for a non-whole-session object fails.
+    forged_omit_bundle = tmp_path / "pi-forged-omit.bundle"
+    shutil.copytree(pi_bundle, forged_omit_bundle)
+    j1_rel = f"objects/sha256/{j1_out.digest[7:9]}/{j1_out.digest[9:]}"
+    (forged_omit_bundle / j1_rel).unlink()
+    om_path = forged_omit_bundle / "provenance" / "omissions.json"
+    om_list = json.loads(om_path.read_bytes())
+    om_list.append(
+        {
+            "digest": j1_out.digest,
+            "reason": "ancestor-post-cut-whole-session",
+            "acquisition": "excluded-by-visibility-cut",
+            "affected_capabilities": [],
+        }
+    )
+    om_path.write_bytes(canonical_bytes(om_list))
+    fo_files = {
+        p.relative_to(forged_omit_bundle).as_posix(): p.read_bytes()
+        for p in sorted(forged_omit_bundle.rglob("*"))
+        if p.is_file()
+    }
+    fo_manifest = json.loads(fo_files["manifest.json"])
+    fo_manifest["inventory"] = [
+        {"path": p, "size": len(fo_files[p]), "digest": sha256_digest(fo_files[p])}
+        for p in sorted(fo_files)
+        if p != "manifest.json"
+    ]
+    (forged_omit_bundle / "manifest.json").write_bytes(canonical_bytes(fo_manifest))
+    with pytest.raises(ImportRejected, match="not a cut-ancestor whole-session"):
+        import_bundle(
+            forged_omit_bundle,
+            Store(tmp_path / "pi-fo-a", clock=LogicalClock()),
+            evaluator_store=Store(
+                tmp_path / "pi-fo-e", clock=LogicalClock(), allowed_visibility=("evaluator",)
+            ),
+        )
 
 
 # ------------------------------------------------ Item 4: Huddles mock, crash dedup, gate
@@ -1609,3 +1679,161 @@ def test_round4_isolation_atomic_import_and_precommit_fork_guards(tmp_path):
         import_bundle(shadow_bundle, shadow_a, evaluator_store=shadow_e)
     assert not shadow_a.has_object(eval_secret.digest)
     assert not shadow_a.has_record("artifact", eval_secret.digest)
+
+
+def test_thread_02_shared_mapping_and_wade_outcomes_export(tmp_path):
+    """Verify 00-Next-Arc 9-field mapping and Thread 02 huddles.analytics.outcomes.export/1."""
+    case = _case()
+    ref_bytes = (case.root / case.manifest.references.path).read_bytes()
+    protected = [ref_bytes, case.manifest.references.sha256]
+
+    assert usd_to_microdollars("0.40") == 400_000
+    assert usd_to_microdollars("0.00") == 0
+    assert usd_to_microdollars(None) is None
+    with pytest.raises(IntegrityError):
+        usd_to_microdollars(0.40)  # type: ignore[arg-type]
+    with pytest.raises(IntegrityError):
+        usd_to_microdollars("-0.01")
+
+    event_time = "2026-12-21T00:00:00Z"
+    packet = build_review_packet(
+        objective="Verify citation boundary on diazomethane.",
+        run_id="diaz-audit-fork-a",
+        parent_run_id="diaz-parent",
+        gate="questdb-vte-audit-gate",
+        evaluator_revision="vte-claims-reanalysis@4-unique-job",
+        disputed_evidence_ids=[{"claim_tag": "claim.01", "cited_job_id": "j0002"}],
+        costs={"agent_cost_usd": "0.40", "solver_jobs": 2, "live_calls": 0},
+        replay_command="uv run onoda replay diaz-audit-fork-a --store fresh-agent --offline",
+        bundle_digest="sha256:" + "a" * 64,
+        room="local-mock://questdb-audit-dryrun",
+        policy_revision="audit-fix-v1",
+        event_time=event_time,
+        synthetic=True,
+        protected_needles=protected,
+    )
+    room = LocalMockHuddles(state_dir=tmp_path / "room", protected_needles=protected)
+    room.deliver(packet)
+    dd = packet["dedupe"]["digest"]
+    accepted = room.record_reviewer_action(dd, reviewer="alice", action="accept_audit")
+    stored = room.get_packet(dd)
+    assert stored is not None
+    gate_dec = ProjectGate.evaluate_promotion(
+        packet=stored,
+        reviewer_decision=accepted,
+        false_accepts=0,
+        false_success_claims=0,
+        controlled_comparison_complete=False,
+    )
+
+    # 9-field temporary exchange record from 00-Next-Arc.md.
+    shared = build_shared_outcome_mapping(
+        packet=stored,
+        room=room.room,
+        policy_revision="audit-fix-v1",
+        event_time=event_time,
+        reviewer_decision=accepted,
+        gate_decision=gate_dec,
+        protected_needles=protected,
+    )
+    assert shared["schema"] == SHARED_MAPPING_SCHEMA
+    for req_key in (
+        "room",
+        "objective",
+        "attempt",
+        "parent_attempt",
+        "policy_revision",
+        "evidence_reference",
+        "evaluator_revision",
+        "verdict",
+        "event_time",
+    ):
+        assert req_key in shared
+    assert shared["attempt"] == "diaz-audit-fork-a"
+    assert shared["parent_attempt"] == "diaz-parent"
+    assert shared["verdict"] == "accepted"
+
+    # Thread 02 Wade export (`huddles.analytics.outcomes.export/1`).
+    row_priced = wade_outcome_from_packet(
+        packet=stored,
+        objective_id="obj-diaz-1",
+        assignment_id="asgn-1",
+        room_id="questdb-audit-dryrun",
+        room_name="questdb-audit-dryrun",
+        arm_id="S1-audit-fork",
+        route="onoda:offline",
+        policy_revision="audit-fix-v1",
+        assigned_at=event_time,
+        reviewer_decision=accepted,
+        gate_decision=gate_dec,
+        model_path=("synthetic-fixture",),
+        cost_basis="billed",
+        accepted_at=event_time,
+    )
+    row_unpriced = wade_outcome_from_packet(
+        packet=stored,
+        objective_id="obj-diaz-2",
+        assignment_id="asgn-2",
+        room_id="questdb-audit-dryrun",
+        arm_id="S1-unpriced",
+        route="onoda:offline",
+        policy_revision="audit-fix-v1",
+        assigned_at=event_time,
+        cost_basis="unpriced",
+    )
+    exported = build_wade_outcomes_export(
+        [row_unpriced, row_priced],
+        snapshot_at=event_time,
+        as_of=event_time,
+        since=event_time,
+        protected_needles=protected,
+    )
+    assert exported["schema_version"] == WADE_OUTCOMES_EXPORT_SCHEMA_VERSION
+    assert exported["digest"].startswith("sha256:") and len(exported["digest"]) == 71
+    assert exported["ranking_suppressed"] is True
+    assert exported["ranking_suppression_reasons"] == ["unpriced_attempts"]
+    assert exported["coverage"]["total_assignments"] == 2
+    assert exported["coverage"]["priced_attempts"] == 1
+    assert exported["coverage"]["unpriced_attempts"] == 1
+    assert exported["coverage"]["cohort_complete"] is False
+    assert exported["reconciliation"]["billed_turn_spend_microdollars"] == 400_000
+    assert exported["reconciliation"]["total_turn_spend_microdollars"] == 400_000
+    # Rows are sorted deterministically by (objective_id, room_id, assignment_id, arm_id).
+    assert [r["objective_id"] for r in exported["rows"]] == ["obj-diaz-1", "obj-diaz-2"]
+    r0 = exported["rows"][0]
+    assert r0["task_family"] == "questdb-vte-audit"
+    assert r0["known_spend_microdollars"] == 400_000
+    assert r0["independently_accepted"] is True
+    assert r0["verdict_status"] == "accepted"
+    assert r0["followup_status"] == "pending"
+
+    # Protected reference material cannot leak into Wade export.
+    leaked_row = wade_outcome_from_packet(
+        packet=stored,
+        objective_id=f"leaked-{case.manifest.references.sha256}",
+        assignment_id="asgn-leak",
+        room_id="questdb-audit-dryrun",
+        arm_id="S1",
+        route="onoda:offline",
+        policy_revision="audit-fix-v1",
+        assigned_at=event_time,
+    )
+    with pytest.raises(VisibilityError):
+        build_wade_outcomes_export(
+            [leaked_row],
+            snapshot_at=event_time,
+            as_of=event_time,
+            since=event_time,
+            protected_needles=protected,
+        )
+
+    # Dry-run script also emits both shared_mapping and wade_outcomes_export.
+    spec = importlib.util.spec_from_file_location("vte_huddles_dry_run", DRY_RUN_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    out = mod.run_dry_run(tmp_path / "dry-02")
+    assert out["shared_mapping"]["schema"] == SHARED_MAPPING_SCHEMA
+    assert out["wade_outcomes_export"]["schema_version"] == WADE_OUTCOMES_EXPORT_SCHEMA_VERSION
+    assert (tmp_path / "dry-02" / "shared-outcome-mapping.json").is_file()
+    assert (tmp_path / "dry-02" / "wade-outcomes-export.json").is_file()
