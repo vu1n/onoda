@@ -1815,6 +1815,9 @@ def test_thread_02_shared_mapping_and_wade_outcomes_export(tmp_path):
         "-Infinity",
         "1e15",
         "1e100000000",
+        "1e-1000033",
+        "1e-100000000",
+        10**5000,
         "1.00000000000000000000000000001",
     ):
         with pytest.raises(IntegrityError):

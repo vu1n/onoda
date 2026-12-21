@@ -705,7 +705,7 @@ def _check_non_empty_str(value: Any, label: str) -> str:
 
 def _check_non_neg_int(value: Any, label: str) -> int:
     if type(value) is not int or value < 0 or value > _MAX_SAFE_INT:
-        raise IntegrityError(f"{label} must be an int in [0, {_MAX_SAFE_INT}]; got {value!r}")
+        raise IntegrityError(f"{label} must be an int in [0, {_MAX_SAFE_INT}]")
     return value
 
 
@@ -724,8 +724,12 @@ def usd_to_microdollars(value: str | Decimal | int | None) -> int | None:
         return None
     if isinstance(value, bool) or not isinstance(value, (str, Decimal, int)):
         raise IntegrityError("USD spend must be a decimal string, Decimal, or int, never float")
+    if isinstance(value, int):
+        if value < 0 or value > _MAX_SAFE_INT // MICRODOLLARS_PER_USD:
+            raise IntegrityError("USD spend integer out of IEEE-754 safe microdollar range")
+        return value * MICRODOLLARS_PER_USD
     try:
-        dec = value if isinstance(value, Decimal) else Decimal(str(value))
+        dec = value if isinstance(value, Decimal) else Decimal(value)
     except InvalidOperation as exc:
         raise IntegrityError(f"invalid USD spend {value!r}") from exc
     if not dec.is_finite():
@@ -734,6 +738,8 @@ def usd_to_microdollars(value: str | Decimal | int | None) -> int | None:
         raise IntegrityError(f"negative USD spend {value!r}")
     if dec > _MAX_USD:
         raise IntegrityError(f"USD spend {value!r} exceeds IEEE-754 safe integer range")
+    if dec != 0 and dec.adjusted() < -6:
+        raise IntegrityError(f"USD spend {value!r} has sub-microdollar precision")
     prec = max(28, len(dec.as_tuple().digits) + 12)
     with localcontext() as ctx:
         ctx.prec = prec
@@ -753,9 +759,12 @@ def _validate_packet_decisions(
 ) -> None:
     if not isinstance(packet, dict) or packet.get("schema") != HUDDLES_PACKET_SCHEMA:
         raise IntegrityError("invalid Huddles review packet schema")
-    for key in ("run_id", "evaluator_revision", "gate"):
+    for key in ("run_id", "evaluator_revision", "gate", "objective"):
         if not isinstance(packet.get(key), str) or not packet[key].strip():
             raise IntegrityError(f"packet missing valid {key!r}")
+    disputed = packet.get("disputed_evidence_ids")
+    if disputed is not None and not isinstance(disputed, (list, tuple)):
+        raise IntegrityError("packet disputed_evidence_ids must be a list or tuple")
     expected_dedupe = packet_dedupe(packet["run_id"], packet["evaluator_revision"], packet["gate"])
     if packet.get("dedupe") != expected_dedupe:
         raise IntegrityError("packet dedupe identity is inconsistent with run/evaluator/gate")

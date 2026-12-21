@@ -844,7 +844,6 @@ def _check_visible_excludes_whole_session(
     visible: Mapping[str, str],
     *,
     ancestry_cut: Mapping[str, int] | None = None,
-    cp_seq: int | None = None,
 ) -> None:
     """Refuse checkpoints whose `visible` map directly embeds a whole-session artifact.
 
@@ -856,17 +855,15 @@ def _check_visible_excludes_whole_session(
     forbidden_keys = WHOLE_SESSION_REF_KEYS | set(WHOLE_SESSION_CONFIG_KEYS)
     desc_for = lambda d: store.descriptor(d) if store.has_record("artifact", d) else None  # noqa: E731
     known_whole: set[str] = set()
-    parent_events = store.events(run_id)
     known_whole |= whole_session_artifact_digests(
         store.run_record(run_id) if store.has_record("run", run_id) else None,
-        parent_events,
+        store.events(run_id),
         desc_for,
     )
-    for anc_id, anc_seq in (ancestry_cut or {}).items():
-        anc_events = [e for e in store.events(anc_id) if e.seq <= anc_seq]
+    for anc_id in ancestry_cut or ():
         known_whole |= whole_session_artifact_digests(
             store.run_record(anc_id) if store.has_record("run", anc_id) else None,
-            anc_events,
+            store.events(anc_id),
             desc_for,
         )
 
@@ -970,7 +967,7 @@ def fork_vte_run(
     # Refuse checkpoints whose visible map embeds a whole-session artifact directly
     # (ancestor Run.config / pre-cut run.created refs are excluded by RunView and export_bundle).
     _check_visible_excludes_whole_session(
-        store, parent_run_id, cp.visible, ancestry_cut=cp.ancestry_cut, cp_seq=cp_seq
+        store, parent_run_id, cp.visible, ancestry_cut=cp.ancestry_cut
     )
 
     # Collect pre-cut committed invocation ids so carried frontier entries are journal-verified,

@@ -51,7 +51,12 @@ from onoda.errors import (
     SchemaVersionError,
     VisibilityError,
 )
-from onoda.forks import whole_session_artifact_digests
+from onoda.forks import (
+    WHOLE_SESSION_CONFIG_KEYS,
+    WHOLE_SESSION_LABELS,
+    WHOLE_SESSION_REF_KEYS,
+    whole_session_artifact_digests,
+)
 from onoda.records import (
     RECORD_TYPES,
     ArtifactDescriptor,
@@ -378,44 +383,57 @@ def _ancestor_whole_session_digests(view: _View, closure: _Closure) -> set[str]:
 def _cut_excluded_whole_session_digests(view: _View, closure: _Closure) -> set[str]:
     """Cut-ancestor whole-session digests that are safe to omit without breaking child replay.
 
-    Excludes any digest required by a structured record (task/step/receipt/checkpoint/evaluation)
-    or by a requested root's own journal `payload_refs`, so a tampered bundle cannot mask a
-    missing root or pre-cut artifact by pointing `parent.config['script']` at it.
+    Collects every ref in the closure outside cut-ancestor whole-session slots (`Run.config`
+    whole-session keys and pre-cut ancestor `payload_refs` whole-session keys/labels). Any
+    digest referenced anywhere else (root records/events/payloads, ancestor pre-cut non-whole
+    events, or any structured record) is never cut-excluded.
     """
     anc_whole = _ancestor_whole_session_digests(view, closure)
     if not anc_whole:
         return set()
 
+    def _is_whole_labeled(val: Any) -> bool:
+        if not isinstance(val, str):
+            return False
+        cand = val[9:] if val.startswith("artifact/") else val
+        if not is_digest(cand):
+            return False
+        rec = view.record("artifact", cand)
+        return isinstance(rec, ArtifactDescriptor) and bool(WHOLE_SESSION_LABELS & set(rec.labels))
+
     required_digests: set[str] = set()
 
-    def _add_digest(val: Any) -> None:
-        if isinstance(val, str):
-            cand = val[9:] if val.startswith("artifact/") else val
+    def _collect(kind: str, data: dict[str, Any]) -> None:
+        for ref, _ in extract_refs(kind, data):
+            cand = ref[9:] if ref.startswith("artifact/") else ref
             if is_digest(cand):
                 required_digests.add(cand)
 
-    for run_id, cut in closure.cuts.items():
-        if cut is None:
-            for ev in closure.events.get(run_id, ()):
-                for v in ev.payload_refs.values():
-                    _add_digest(v)
+    cut_ancestors = {r for r, cut in closure.cuts.items() if cut is not None}
+    for run_id, events in closure.events.items():
+        is_anc = run_id in cut_ancestors
+        for ev in events:
+            ev_json = ev.to_json()
+            if is_anc:
+                ev_json = {
+                    **ev_json,
+                    "payload_refs": {
+                        k: v
+                        for k, v in ev.payload_refs.items()
+                        if k not in WHOLE_SESSION_REF_KEYS and not _is_whole_labeled(v)
+                    },
+                }
+            _collect("event", ev_json)
     for rec in closure.records.values():
-        if isinstance(rec, InvocationReceipt):
-            for v in (*rec.inputs.values(), *rec.outputs.values()):
-                _add_digest(v)
-        elif isinstance(rec, Checkpoint):
-            for v in rec.visible.values():
-                _add_digest(v)
-            _add_digest(rec.memory_release)
-        elif isinstance(rec, StepSpec):
-            for v in rec.inputs.values():
-                _add_digest(v)
-        elif rec.kind == "task":
-            for v in rec.to_json().get("inputs", {}).values():
-                _add_digest(v)
-        elif rec.kind == "evaluation":
-            for v in rec.to_json().get("output_refs", {}).values():
-                _add_digest(v)
+        rec_json = rec.to_json()
+        if isinstance(rec, Run) and rec.run_id in cut_ancestors:
+            rec_json = {
+                **rec_json,
+                "config": {
+                    k: v for k, v in rec.config.items() if k not in WHOLE_SESSION_CONFIG_KEYS
+                },
+            }
+        _collect(rec.kind, rec_json)
 
     return anc_whole - required_digests
 
@@ -743,7 +761,14 @@ def export_bundle(
     else:
         view = _StoreView(store)
     closure = _closure(view, roots, extra)
+    anc_whole = _ancestor_whole_session_digests(view, closure)
     cut_excluded = _cut_excluded_whole_session_digests(view, closure)
+    conflicting_whole = sorted((anc_whole - cut_excluded) & closure.objects)
+    if conflicting_whole:
+        raise VisibilityError(
+            f"cannot export bundle: ancestor whole-session artifact(s) referenced past cut: "
+            f"{conflicting_whole}"
+        )
 
     stored = _stored_omissions(store)
     omissions: dict[str, dict[str, Any]] = {}
