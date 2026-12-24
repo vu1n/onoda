@@ -6,6 +6,8 @@ from __future__ import annotations
 class OnodaError(Exception):
     """Base class for all harness errors."""
 
+    launch_metrics: dict[str, int | str] | None = None
+
 
 class CanonicalizationError(OnodaError):
     """A value cannot be canonically encoded (float, unsafe int, unknown type)."""

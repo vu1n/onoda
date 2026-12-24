@@ -1658,11 +1658,8 @@ def main(argv: list[str] | None = None) -> int:
         result = args.func(args)
     except OnodaError as exc:
         error: dict[str, Any] = {"error": type(exc).__name__, "message": str(exc)}
-        if args.func is cmd_pi_run_vte:
-            from onoda.adapters.pi.run import MissingPiSpool
-
-            if isinstance(exc, MissingPiSpool) and exc.metrics is not None:
-                error["launch"] = asdict(exc.metrics)
+        if args.func is cmd_pi_run_vte and exc.launch_metrics is not None:
+            error["launch"] = exc.launch_metrics
         print(json.dumps(error), file=sys.stderr)
         return 2
     print(json.dumps(result, indent=2, sort_keys=True))

@@ -220,9 +220,16 @@ def test_cell_writes_private_diagnostics(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("spooled", "kind"), [(True, "timeout"), (False, "timeout"), (False, "signal")]
+    ("spool", "kind"),
+    [
+        ("ingested", "timeout"),
+        ("missing", "timeout"),
+        ("missing", "signal"),
+        ("empty", "timeout"),
+        ("torn", "signal"),
+    ],
 )
-def test_cli_preserves_launch_evidence_through_ingest(tmp_path, monkeypatch, capsys, spooled, kind):
+def test_cli_preserves_launch_evidence_through_ingest(tmp_path, monkeypatch, capsys, spool, kind):
     from onoda import cli
 
     script = tmp_path / "script.json"
@@ -248,8 +255,8 @@ def test_cli_preserves_launch_evidence_through_ingest(tmp_path, monkeypatch, cap
 
     def fake_run(store, case, **kwargs):
         assert kwargs["timeout_s"] == 1.25
-        if spooled:
-            (tmp_path / run.SPOOL_EVENTS).write_bytes(b"")
+        if spool != "missing":
+            (tmp_path / run.SPOOL_EVENTS).write_bytes(b"{" if spool == "torn" else b"")
         metrics = runtime.LaunchMetrics(
             1250000000,
             1300000000,
@@ -269,16 +276,29 @@ def test_cli_preserves_launch_evidence_through_ingest(tmp_path, monkeypatch, cap
             claim=None,
             observation_pack={},
         )
-        monkeypatch.setattr(run, "ingest_spool", lambda *a, **kw: ingest)
-        return run._ingest_launch(store, result, result, run_id="synthetic", task=None, config={})
+        if spool == "ingested":
+            monkeypatch.setattr(run, "ingest_spool", lambda *a, **kw: ingest)
+        return run._ingest_launch(
+            store,
+            result,
+            result,
+            run_id="synthetic",
+            task=None,
+            config={"mode": "pi-scripted", "variant": "S0"},
+        )
 
     monkeypatch.setattr(run, "run_vte_case", fake_run)
+    spooled = spool == "ingested"
     assert cli.main(argv) == (0 if spooled else 2)
     captured = capsys.readouterr()
     summary = json.loads(captured.out if spooled else captured.err)
     if not spooled:
         assert not captured.out
-        assert "before writing a spool" in summary["message"]
+        if spool == "missing":
+            assert "before writing a spool" in summary["message"]
+        else:
+            assert summary["error"] == "IntegrityError"
+            assert summary["message"] == "spool does not begin with spool.start"
     assert summary["launch"]["exit_kind"] == kind
     assert summary["launch"]["deadline_monotonic_ns"] == 1250000010
     assert summary["launch"]["reply_disconnects"] == 1

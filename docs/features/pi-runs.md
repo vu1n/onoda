@@ -71,5 +71,5 @@ test creates the script, ladder, stores and paths; `scripts/demo.sh` shows the s
   exit. Both a timeout and SIGHUP can yield -1. The deadline uses the host monotonic clock
   at the start of the communicate wait. Compare it only within that clock domain.
   `wait_ns` includes timeout cleanup. `broker_close_ns` includes shutdown and any in-flight job.
-- If Pi exits before writing the spool, `run-vte` still exits 2. Read the final JSON error in
-  `run.err` for launch metrics. There is no ingested run to grade.
+- If the spool is absent or fails ingest, `run-vte` still exits 2. Read the final JSON error in
+  `run.err` for launch metrics. The original error still blocks grading.
