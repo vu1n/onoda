@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -53,7 +54,14 @@ from onoda.adapters.pi.ingest import (
     ingest_spool,
     recorded_script,
 )
-from onoda.adapters.pi.runtime import Launch, LaunchResult, LiveSettings, build_launch, launch
+from onoda.adapters.pi.runtime import (
+    Launch,
+    LaunchMetrics,
+    LaunchResult,
+    LiveSettings,
+    build_launch,
+    launch,
+)
 from onoda.adapters.pi.sandbox import PiSandbox
 from onoda.adapters.pi.task import check_doc_name, stage_bundle
 from onoda.adapters.pi.vte import stage_vte_bundle
@@ -110,6 +118,7 @@ class PiRun:
     ingest: IngestResult
     exit_code: int
     stderr_tail: str
+    metrics: LaunchMetrics | None = None
 
 
 @dataclass(frozen=True)
@@ -344,7 +353,7 @@ def _ingest_launch(
         expected_session_dir=prepared.session_dir,
         **journal,
     )
-    return PiRun(ingested, result.exit_code, result.stderr[-2000:])
+    return PiRun(ingested, result.exit_code, result.stderr[-2000:], result.metrics)
 
 
 def _record_driver(
@@ -481,9 +490,18 @@ def _launch_with_broker(prepared: Launch, broker: OrcaBroker, timeout_s: float) 
     """
     broker.serve(prepared.env[ENV_BROKER])
     try:
-        return launch(prepared, timeout_s=timeout_s)
+        result = launch(prepared, timeout_s=timeout_s)
     finally:
+        closing = time.monotonic_ns()
         broker.close()
+    if result.metrics is None:
+        return result
+    metrics = dataclasses.replace(
+        result.metrics,
+        broker_close_ns=time.monotonic_ns() - closing,
+        reply_disconnects=broker.reply_disconnects,
+    )
+    return dataclasses.replace(result, metrics=metrics)
 
 
 def run_vte_case(

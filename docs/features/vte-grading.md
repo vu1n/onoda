@@ -1,6 +1,7 @@
 ---
 id: vte-grading
 paths:
+  - "src/onoda/adapters/pi/vte_diagnostics.py"
   - "src/onoda/science/vte.py"
   - "src/onoda/adapters/pi/vte.py"
   - "src/onoda/adapters/pi/vte_contract.py"
@@ -24,6 +25,7 @@ entry:
   - "src/onoda/huddles.py:build_wade_outcomes_export"
   - "src/onoda/adapters/pi/vte_experiment.py:aggregate_memory_gap_experiment"
 tests:
+  - "tests/test_vte_diagnostics.py"
   - "tests/test_pi_vte_grading.py"
   - "tests/test_pi_vte_end_to_end.py"
   - "tests/test_vte_grader_audit.py"
@@ -60,6 +62,7 @@ end-to-end test assembles these inputs offline; the experiment runner is the liv
 | Submit and grade a claim, then report it | `uv run pytest tests/test_pi_vte_end_to_end.py::test_cli_run_evaluate_report` | JSON includes identity-based grade and per-arm report from a scripted run. |
 | Challenge state identity, units, missing irreps and process denominators | `uv run pytest tests/test_pi_vte_grading.py tests/test_vte_contract.py` | Unsupported claims gain no identity credit; absent evidence and zero/old accuracy denominators stay unresolved. |
 | Audit known-wrong claims and injected output | `uv run pytest tests/test_vte_grader_audit.py tests/test_pi_vte_faults.py` | Audit counts surviving mutations and the report keeps injected/no-trigger runs apart from clean arms. |
+| Reconcile synthetic host work and launch exits | `uv run pytest tests/test_vte_diagnostics.py` | Host-only failures stay outside agent receipts and disconnects remain independent of timeout. |
 
 ## Gotchas
 
@@ -87,3 +90,12 @@ end-to-end test assembles these inputs offline; the experiment runner is the liv
   Split isolation runs before evaluator reference access. Live runs require pinned ladder and
   memory inputs plus frozen caps and model; synthetic tasks with memory inputs still obey arm
   isolation. Sum abstentions per run and round Pi spend upward to whole microdollars.
+- New memory-gap cells write private `diagnostics.json` beside telemetry. The four
+  monotonic phase durations partition the measured cell wall time before diagnostics.
+  Pi wait and broker shutdown are inside `run_vte`. The frozen report's `timed_out`
+  also covers incomplete summaries. Use `launch.exit_kind` for process attribution.
+  Legacy records lack this evidence. Analysis never backfills it.
+- Receipt counts include cache hits. Host executions exclude hits and refusals and
+  include unspooled work. Host failures include parser failures. A completed unspooled
+  job with missing or mismatched host output stays unclassified. Host-only logs never
+  enter the agent store or the handoff. Diagnostics do not affect grading or screening.

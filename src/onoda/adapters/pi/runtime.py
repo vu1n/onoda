@@ -40,9 +40,10 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from onoda.adapters.pi.contract import (
     DECIMAL_RE,
@@ -635,6 +636,16 @@ def build_launch(
 
 
 @dataclass(frozen=True)
+class LaunchMetrics:
+    timeout_ns: int
+    wait_ns: int
+    exit_kind: Literal["ok", "timeout", "signal", "error"]
+    deadline_monotonic_ns: int
+    broker_close_ns: int = 0
+    reply_disconnects: int = 0
+
+
+@dataclass(frozen=True)
 class LaunchResult:
     exit_code: int
     stdout: str
@@ -643,6 +654,7 @@ class LaunchResult:
     session_dir: Path
     timed_out: bool
     spool_key: bytes = field(default=b"", repr=False)
+    metrics: LaunchMetrics | None = None
 
 
 def launch(launch: Launch, *, timeout_s: float) -> LaunchResult:
@@ -664,6 +676,7 @@ def launch(launch: Launch, *, timeout_s: float) -> LaunchResult:
         errors="replace",
         start_new_session=True,
     )
+    started = time.monotonic_ns()
     timed_out = False
     try:
         stdout, stderr = proc.communicate(timeout=timeout_s)
@@ -671,8 +684,16 @@ def launch(launch: Launch, *, timeout_s: float) -> LaunchResult:
         timed_out = True
         _kill_group(proc.pid)
         stdout, stderr = proc.communicate()
+    elapsed = time.monotonic_ns() - started
     _kill_group(proc.pid)
     _keep_logs(launch.spool_dir.parent, stdout, stderr)
+    timeout_ns = round(timeout_s * 1_000_000_000)
+    if timed_out:
+        kind = "timeout"
+    elif proc.returncode < 0:
+        kind = "signal"
+    else:
+        kind = "error" if proc.returncode else "ok"
     return LaunchResult(
         -1 if timed_out else proc.returncode,
         stdout,
@@ -681,6 +702,7 @@ def launch(launch: Launch, *, timeout_s: float) -> LaunchResult:
         launch.session_dir,
         timed_out,
         launch.spool_key,
+        LaunchMetrics(timeout_ns, elapsed, kind, started + timeout_ns),
     )
 
 

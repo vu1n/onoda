@@ -22,6 +22,7 @@ entry:
   - "src/onoda/adapters/pi/runtime.py"
   - "src/onoda/adapters/pi/ingest.py"
 tests:
+  - "tests/test_vte_diagnostics.py"
   - "tests/test_pi_end_to_end.py"
   - "tests/test_pi_fork.py"
   - "tests/test_pi_extensions.py"
@@ -66,3 +67,7 @@ test creates the script, ladder, stores and paths; `scripts/demo.sh` shows the s
   is tamper evidence, not a sandbox against a process that can read the recorder's memory.
 - Pi native resume is unimplemented. RLM/imported/finalized runs and some reducer live
   continuations cannot be forked. [Adapter seam](../ADAPTER_SEAM.md) records the runtime gaps.
+- For `pi run-vte`, use `launch.exit_kind` to distinguish timeout, signal, error and clean
+  exit. Both a timeout and SIGHUP can yield -1. The deadline uses the host monotonic clock
+  at the start of the communicate wait. Compare it only within that clock domain.
+  `wait_ns` includes timeout cleanup. `broker_close_ns` includes shutdown and any in-flight job.

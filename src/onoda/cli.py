@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -463,7 +464,10 @@ def cmd_pi_run_vte(a) -> Any:
             max_output_bytes=a.orca_max_output_mib << 20,
         ),
     )
-    return _pi_run_summary(pi)
+    summary = _pi_run_summary(pi)
+    if pi.metrics is not None:
+        summary["launch"] = asdict(pi.metrics)
+    return summary
 
 
 def cmd_pi_fork(a) -> Any:

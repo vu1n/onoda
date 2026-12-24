@@ -17,6 +17,7 @@ entry:
   - "src/onoda/science/orca_sandbox.py"
   - "src/onoda/science/orca_faults.py:load_fault_plan"
 tests:
+  - "tests/test_vte_diagnostics.py"
   - "tests/test_orca_broker.py"
   - "tests/test_orca_sandbox.py"
   - "tests/test_orca_faults.py"
@@ -64,3 +65,6 @@ neither an ORCA license nor a live model.
 - Faults apply only to eligible real executions; a genuine failure consumes the trigger
   without injection. Faulted/edited-plan/not-fired arms stay distinct in reports. Tests remain
   synthetic because they use scripted Pi and stand-ins; no live pilot is implied.
+- A journaled reply may never reach the spool. `launch.reply_disconnects` counts broken
+  pipes and connection resets while sending replies. A successful write cannot prove receipt.
+  Disconnects can coincide with Pi timeouts and do not trigger a retry.

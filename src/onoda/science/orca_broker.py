@@ -705,6 +705,7 @@ class OrcaBroker:
         self.real_dir = self.journal_path.parent / "real"  # host-side, never in the Pi work dir
         self._seq = 0
         self._lock = threading.Lock()
+        self.reply_disconnects = 0
         self._server: socketserver.UnixStreamServer | None = None
         self._thread: threading.Thread | None = None
         self.socket_path: Path | None = None
@@ -1112,8 +1113,12 @@ class OrcaBroker:
 
     def _send(self, wfile: BinaryIO, reply: BrokerReply) -> None:
         """Write one reply line; a separate method so tests can interpose on the send."""
-        wfile.write(reply.model_dump_json().encode() + b"\n")
-        wfile.flush()
+        try:
+            wfile.write(reply.model_dump_json().encode() + b"\n")
+            wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            self.reply_disconnects += 1
+            raise
 
     def serve(self, socket_path: str | os.PathLike[str]) -> None:
         """Listen on `socket_path` (mode 0600) in one background thread."""
