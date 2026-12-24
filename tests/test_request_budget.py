@@ -257,3 +257,15 @@ def test_stop_before_reservation_returns_prevents_dispatch(budget, monkeypatch):
     with pytest.raises(SubmissionUncertain):
         budget.submit(attempt(1), authority)
     assert not authority.sent
+
+
+def test_missing_ledger_cannot_be_recreated_under_active_marker(budget):
+    budget.submit(attempt(1), Synthetic(USD, USD))
+    budget.path.unlink()
+    with pytest.raises(FileExistsError):
+        RequestBudget.create(budget.path, run_micro_usd=USD, total_micro_usd=16 * USD)
+    assert not budget.path.exists()
+    later = Synthetic(1, 1)
+    with pytest.raises(sqlite3.OperationalError):
+        RequestBudget(budget.path).submit(attempt(2), later)
+    assert not later.sent

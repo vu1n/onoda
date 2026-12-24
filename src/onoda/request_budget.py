@@ -69,7 +69,10 @@ class RequestBudget:
         if not _amount(run_micro_usd) or not _amount(total_micro_usd):
             raise CapabilityError("caps must be positive integer microdollars")
         budget = cls(path)
+        if budget._active.exists():
+            raise FileExistsError(f"batch marker already exists: {budget._active}")
         budget.path.touch(exist_ok=False, mode=0o600)
+        budget._active.touch(exist_ok=False, mode=0o600)
         with budget._transaction() as db:
             db.execute("CREATE TABLE caps (per_run INTEGER NOT NULL, total INTEGER NOT NULL)")
             db.execute("INSERT INTO caps VALUES (?, ?)", (run_micro_usd, total_micro_usd))
@@ -83,7 +86,6 @@ class RequestBudget:
                     charged INTEGER
                 )"""
             )
-        budget._active.touch(mode=0o600, exist_ok=False)
         return budget
 
     @property
