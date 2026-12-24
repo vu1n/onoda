@@ -61,12 +61,15 @@ class RequestBudget:
 
     path: Path
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "path", self.path.resolve())
+
     @classmethod
     def create(cls, path: Path, *, run_micro_usd: int, total_micro_usd: int) -> "RequestBudget":
         if not _amount(run_micro_usd) or not _amount(total_micro_usd):
             raise CapabilityError("caps must be positive integer microdollars")
-        path.touch(exist_ok=False, mode=0o600)
-        budget = cls(path.resolve())
+        budget = cls(path)
+        budget.path.touch(exist_ok=False, mode=0o600)
         with budget._transaction() as db:
             db.execute("CREATE TABLE caps (per_run INTEGER NOT NULL, total INTEGER NOT NULL)")
             db.execute("INSERT INTO caps VALUES (?, ?)", (run_micro_usd, total_micro_usd))
@@ -85,8 +88,11 @@ class RequestBudget:
 
     @property
     def _active(self) -> Path:
-        path = self.path.resolve()
-        return path.with_name(path.name + ".active")
+        return self.path.with_name(self.path.name + ".active")
+
+    def _require_active(self) -> None:
+        if not self._active.is_file():
+            raise SubmissionUncertain("batch stopped by unresolved billing")
 
     def _stop(self) -> None:
         # A competing SQLite writer must not prevent a terminal billing stop.
@@ -101,7 +107,7 @@ class RequestBudget:
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
         # Reopening a missing ledger must never silently create a fresh allowance.
-        uri = self.path.resolve().as_uri() + "?mode=rw"
+        uri = self.path.as_uri() + "?mode=rw"
         with closing(sqlite3.connect(uri, uri=True)) as db, db:
             db.execute("PRAGMA synchronous=FULL")
             db.execute("BEGIN IMMEDIATE")
@@ -110,8 +116,7 @@ class RequestBudget:
     def _reserve(self, request: Request, bound: VerifiedBound) -> None:
         # Serialize the two cap checks and the hold across processes, not just threads.
         with self._transaction() as db:
-            if not self._active.is_file():
-                raise SubmissionUncertain("batch stopped by unresolved billing")
+            self._require_active()
             per_run, total = db.execute("SELECT per_run, total FROM caps").fetchone()
             run_used, batch_used = db.execute(
                 """SELECT COALESCE(SUM(COALESCE(charged, reserved)) FILTER (WHERE run_id=?), 0),
@@ -156,6 +161,8 @@ class RequestBudget:
         ):
             raise CapabilityError("no verified positive upper bound for this exact request")
         self._reserve(request, bound)
+        # SQLite readers can delay the commit while another dispatcher stops the batch.
+        self._require_active()
         try:
             charge = authority.dispatch(request, bound)
             if (

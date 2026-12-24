@@ -223,3 +223,37 @@ def test_unresolved_billing_stops_batch_while_writer_is_busy(budget):
     with pytest.raises(SubmissionUncertain):
         RequestBudget(budget.path).submit(attempt(2, "b"), other)
     assert not other.sent
+
+
+def test_reopened_budget_settles_against_original_batch(tmp_path, budget, monkeypatch):
+    other = tmp_path / "other"
+    other.mkdir()
+    second = RequestBudget.create(other / "batch.db", run_micro_usd=USD, total_micro_usd=USD)
+    second.submit(attempt(1), Synthetic(USD, USD))
+    monkeypatch.chdir(tmp_path)
+    reopened = RequestBudget(budget.path.relative_to(tmp_path))
+    authority = Synthetic(USD, 0)
+
+    def moved(request, bound):
+        monkeypatch.chdir(other)
+        return FinalCharge(request, 0)
+
+    authority.dispatch = moved
+    reopened.submit(attempt(1), authority)
+    with pytest.raises(BudgetExceeded):
+        second.submit(attempt(2), Synthetic(1, 1))
+    budget.submit(attempt(2), Synthetic(USD, USD))
+
+
+def test_stop_before_reservation_returns_prevents_dispatch(budget, monkeypatch):
+    reserve = RequestBudget._reserve
+
+    def stop_after_commit(self, request, bound):
+        reserve(self, request, bound)
+        RequestBudget(self.path)._stop()
+
+    monkeypatch.setattr(RequestBudget, "_reserve", stop_after_commit)
+    authority = Synthetic(USD, 0)
+    with pytest.raises(SubmissionUncertain):
+        budget.submit(attempt(1), authority)
+    assert not authority.sent
