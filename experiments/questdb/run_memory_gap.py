@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from pathlib import Path
@@ -18,6 +19,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
+from onoda.adapters.pi.vte_diagnostics import reconcile_jobs  # noqa: E402
 from onoda.adapters.pi.vte_experiment import (  # noqa: E402
     MemoryGapSpec,
     RunTelemetry,
@@ -195,8 +197,9 @@ def _run_cell(cell, out, work_prefix, args, spec, orca, mpi, per_run_cap):
     ]
     for doc in cell.memory_files:
         cmd.extend(("--doc", str(ROOT / doc)))
-    started = time.monotonic()
+    started = time.monotonic_ns()
     run = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, check=False)
+    ran = time.monotonic_ns()
     (directory / "run.json").write_text(run.stdout)
     (directory / "run.err").write_text(run.stderr)
     if run.returncode:
@@ -220,6 +223,7 @@ def _run_cell(cell, out, work_prefix, args, spec, orca, mpi, per_run_cap):
         text=True,
         check=False,
     )
+    evaluated = time.monotonic_ns()
     if evaluate.returncode:
         raise RuntimeError(f"{cell.run_id} evaluate-vte failed: {evaluate.stderr[-1000:]}")
     (directory / "evaluate.json").write_text(evaluate.stdout)
@@ -239,20 +243,31 @@ def _run_cell(cell, out, work_prefix, args, spec, orca, mpi, per_run_cap):
         text=True,
         check=False,
     )
+    audited = time.monotonic_ns()
     if audit.returncode:
         raise RuntimeError(f"{cell.run_id} audit failed: {audit.stderr[-1000:]}")
     (directory / "audit.json").write_text(audit.stdout)
     store = Store(directory / "store")
     meta = _telemetry(store, cell.run_id, directory)
-    meta = RunTelemetry(
-        cost_usd=meta.cost_usd,
-        cost_basis=meta.cost_basis,
-        run_wall_seconds=int(time.monotonic() - started),
-        solver_wall_seconds=meta.solver_wall_seconds,
-        provider_error=run_summary.get("status") == "provider-error",
-        timed_out=run_summary.get("status") == "timeout" or run_summary.get("complete") is False,
-    )
-    (directory / "telemetry.json").write_text(_json(meta.__dict__))
+    finished = time.monotonic_ns()
+    meta = replace(meta, run_wall_seconds=(finished - started) // 1_000_000_000)
+    (directory / "telemetry.json").write_text(_json(asdict(meta)))
+    if "launch" in run_summary:
+        digest = store.run_record(cell.run_id).config["broker_journal"]
+        entries = parse_journal(store.get_bytes(digest), f"broker journal {cell.run_id}")
+        diagnostics = {
+            "schema": "onoda.memory-gap-diagnostics/1",
+            "run_id": cell.run_id,
+            "launch": run_summary["launch"],
+            "phase_ns": {
+                "run_vte": ran - started,
+                "evaluate": evaluated - ran,
+                "audit": audited - evaluated,
+                "telemetry": finished - audited,
+            },
+            "jobs": asdict(reconcile_jobs(store, cell.run_id, entries, directory / "jobs")),
+        }
+        (directory / "diagnostics.json").write_text(_json(diagnostics))
     false_success_claims = int(json.loads(evaluate.stdout)["false_success_claims"])
     false_accepts = int(json.loads(audit.stdout)["false_accepts"])
     print(
