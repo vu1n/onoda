@@ -33,7 +33,9 @@ def reconcile_jobs(
         for job in event.payload["jobs"]
     }
     executions = 0
-    failed, timeouts, unknown = [], [], []
+    failed: list[str] = []
+    timeouts: list[str] = []
+    unknown: list[str] = []
     for entry in entries:
         if entry.event != "reply" or not entry.executed_here:
             continue
@@ -60,6 +62,7 @@ def reconcile_jobs(
 
 
 def _host_log(jobs: Path, entry: BrokerJournalEntry) -> bytes | None:
+    """An unspooled log is outside the store. Only its journal digest binds it to the job."""
     sid = entry.scheduler_job_id
     if not sid or not re.fullmatch(r"job-[0-9]+", sid):
         return None

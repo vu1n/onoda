@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from pathlib import Path
@@ -250,15 +250,8 @@ def _run_cell(cell, out, work_prefix, args, spec, orca, mpi, per_run_cap):
     store = Store(directory / "store")
     meta = _telemetry(store, cell.run_id, directory)
     finished = time.monotonic_ns()
-    meta = RunTelemetry(
-        cost_usd=meta.cost_usd,
-        cost_basis=meta.cost_basis,
-        run_wall_seconds=(finished - started) // 1_000_000_000,
-        solver_wall_seconds=meta.solver_wall_seconds,
-        provider_error=run_summary.get("status") == "provider-error",
-        timed_out=run_summary.get("status") == "timeout" or run_summary.get("complete") is False,
-    )
-    (directory / "telemetry.json").write_text(_json(meta.__dict__))
+    meta = replace(meta, run_wall_seconds=(finished - started) // 1_000_000_000)
+    (directory / "telemetry.json").write_text(_json(asdict(meta)))
     if "launch" in run_summary:
         digest = store.run_record(cell.run_id).config["broker_journal"]
         entries = parse_journal(store.get_bytes(digest), f"broker journal {cell.run_id}")
