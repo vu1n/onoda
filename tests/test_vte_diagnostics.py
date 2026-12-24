@@ -128,10 +128,47 @@ def test_cell_writes_private_diagnostics(tmp_path, monkeypatch):
     def fake_run(*args, **kwargs):
         return SimpleNamespace(returncode=0, stdout=json.dumps(next(responses)), stderr="")
 
+    log = b"SYNTHETIC OUTPUT\n                             ****ORCA TERMINATED NORMALLY****\n"
+    journal = [
+        BrokerJournalEntry(
+            seq=1,
+            event="reply",
+            job_id="j0001",
+            key="a",
+            status="completed",
+            executed_here=True,
+            output_sha256=sha256_digest(log),
+            duration_ms=100,
+        ),
+        BrokerJournalEntry(
+            seq=2,
+            event="reply",
+            job_id="j0002",
+            key="b",
+            status="failed",
+            reason="timeout",
+            executed_here=True,
+            output_sha256=sha256_digest(b""),
+            duration_ms=950,
+        ),
+    ]
+    data = b"\n".join(e.model_dump_json(by_alias=True).encode() for e in journal)
+    objects = {sha256_digest(data): data, sha256_digest(log): log}
+    events = [
+        SimpleNamespace(type="invocation.committed", payload={"invocation_id": "i1"}),
+        SimpleNamespace(type="pi.broker-unspooled", payload={"jobs": ["j0002"]}),
+    ]
+    receipt = SimpleNamespace(
+        invocation_kind="execution",
+        status="succeeded",
+        metadata={"job_id": "j0001", "executed_here": True},
+        outputs={"log": sha256_digest(log)},
+    )
     fake_store = SimpleNamespace(
-        events=lambda rid: [],
-        run_record=lambda rid: SimpleNamespace(config={"broker_journal": "synthetic"}),
-        get_bytes=lambda digest: b"",
+        events=lambda rid: events,
+        receipt=lambda iid: receipt,
+        run_record=lambda rid: SimpleNamespace(config={"broker_journal": sha256_digest(data)}),
+        get_bytes=objects.__getitem__,
     )
     ticks = iter([0, 2000000000, 3000000000, 6000000000, 7000000000])
     for key, val in {
@@ -150,7 +187,17 @@ def test_cell_writes_private_diagnostics(tmp_path, monkeypatch):
         "audit": 3000000000,
         "telemetry": 1000000000,
     }
-    assert result["jobs"]["host_executions"] == 0
+    assert result["jobs"] == {
+        "host_executions": 2,
+        "host_failed_ids": ["j0002"],
+        "host_timeout_ids": ["j0002"],
+        "host_unclassified_ids": [],
+        "unspooled_ids": ["j0002"],
+        "receipt_jobs": 1,
+        "receipt_failures": 0,
+    }
+    assert meta.timed_out is True
+    assert meta.solver_wall_seconds == 2
     assert meta.run_wall_seconds == 7
     assert "launch" not in json.loads((directory / "telemetry.json").read_text())
 
