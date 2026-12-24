@@ -74,7 +74,8 @@ judgments in a separate evaluator store. The demo constructs all declarations fo
 
 - `RequestBudget` is an offline contract. The live Pi runner has no billing authority and
   is unchanged. It still stops on estimated spend after a response. No live ceiling is verified.
-- The host must protect one shared local database per batch, assign stable run IDs and
+- The host must protect one shared local database and its adjacent `.active` file per batch,
+  assign stable run IDs and
   globally unique attempt IDs within it, and own the authority. A request envelope binds
   the route, model, limits and billable payload. The ledger stores its digest. Evidence
   IDs must be unique and nonsecret. Only synthetic authorities exist in tests.
@@ -84,7 +85,9 @@ judgments in a separate evaluator store. The demo constructs all declarations fo
   by the authority. Never substitute catalog prices or an agent-supplied estimate.
 - The transaction commits both reservations before dispatch. A verified final charge
   releases the unused amount. Missing or invalid final billing, over-bound charges and
-  caught interruptions stop new admissions. A hard process exit leaves the full hold
+  caught interruptions stop new admissions by removing the active marker independently
+  of SQLite writer contention. Keep both files together. Never recreate a missing marker.
+  A hard process exit leaves the full hold
   counted under both caps. Other requests can spend only the remaining allowance.
   There is no automatic release or retry. An authority breaking its guarantee can
   already have overcharged before the guard detects it.

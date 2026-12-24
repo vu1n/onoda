@@ -1,5 +1,6 @@
 """Offline admission contract. No live provider implements BillingAuthority."""
 
+import os
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
@@ -76,11 +77,26 @@ class RequestBudget:
                     evidence_id TEXT UNIQUE NOT NULL,
                     envelope_digest TEXT NOT NULL,
                     reserved INTEGER NOT NULL,
-                    charged INTEGER,
-                    uncertain INTEGER NOT NULL DEFAULT 0
+                    charged INTEGER
                 )"""
             )
+        budget._active.touch(mode=0o600, exist_ok=False)
         return budget
+
+    @property
+    def _active(self) -> Path:
+        path = self.path.resolve()
+        return path.with_name(path.name + ".active")
+
+    def _stop(self) -> None:
+        # A competing SQLite writer must not prevent a terminal billing stop.
+        marker = self._active
+        marker.unlink(missing_ok=True)
+        directory = os.open(marker.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
 
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
@@ -94,7 +110,7 @@ class RequestBudget:
     def _reserve(self, request: Request, bound: VerifiedBound) -> None:
         # Serialize the two cap checks and the hold across processes, not just threads.
         with self._transaction() as db:
-            if db.execute("SELECT 1 FROM attempts WHERE uncertain LIMIT 1").fetchone():
+            if not self._active.is_file():
                 raise SubmissionUncertain("batch stopped by unresolved billing")
             per_run, total = db.execute("SELECT per_run, total FROM caps").fetchone()
             run_used, batch_used = db.execute(
@@ -150,15 +166,12 @@ class RequestBudget:
                 raise SubmissionUncertain("missing or invalid final billing for this request")
             if charge.micro_usd > bound.micro_usd:
                 raise IntegrityError("final billing exceeds the guaranteed upper bound")
-        except BaseException:
             with self._transaction() as db:
                 db.execute(
-                    "UPDATE attempts SET uncertain=1 WHERE attempt_id=?", (request.attempt_id,)
+                    "UPDATE attempts SET charged=? WHERE attempt_id=?",
+                    (charge.micro_usd, request.attempt_id),
                 )
+        except BaseException:
+            self._stop()
             raise
-        with self._transaction() as db:
-            db.execute(
-                "UPDATE attempts SET charged=? WHERE attempt_id=?",
-                (charge.micro_usd, request.attempt_id),
-            )
         return charge

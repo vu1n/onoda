@@ -205,3 +205,21 @@ def test_missing_ledger_cannot_reset_batch(tmp_path):
     with pytest.raises(sqlite3.OperationalError):
         RequestBudget(path).submit(attempt(1), authority)
     assert not path.exists() and not authority.sent
+
+
+def test_unresolved_billing_stops_batch_while_writer_is_busy(budget):
+    authority = Synthetic(USD, None)
+    with sqlite3.connect(budget.path) as writer:
+
+        def locked(request, bound):
+            writer.execute("BEGIN IMMEDIATE")
+            return None
+
+        authority.dispatch = locked
+        with pytest.raises(SubmissionUncertain):
+            budget.submit(attempt(1), authority)
+
+    other = Synthetic(1, 1)
+    with pytest.raises(SubmissionUncertain):
+        RequestBudget(budget.path).submit(attempt(2, "b"), other)
+    assert not other.sent
