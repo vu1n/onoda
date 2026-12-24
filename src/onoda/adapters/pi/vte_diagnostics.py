@@ -6,6 +6,7 @@ from pathlib import Path
 
 from onoda.adapters.pi.vte import job_failed, vte_job_counts
 from onoda.canonical import sha256_digest
+from onoda.errors import OnodaError
 from onoda.science.orca_broker import BrokerJournalEntry
 from onoda.science.orca_local import read_produced
 from onoda.store import Store
@@ -20,6 +21,7 @@ class JobDiagnostics:
     host_timeout_ids: list[str]
     host_unclassified_ids: list[str]
     unspooled_ids: list[str]
+    host_unclassified_reasons: dict[str, str]
 
 
 def reconcile_jobs(
@@ -35,7 +37,7 @@ def reconcile_jobs(
     executions = 0
     failed: list[str] = []
     timeouts: list[str] = []
-    unknown: list[str] = []
+    unknown: dict[str, str] = {}
     for entry in entries:
         if entry.event != "reply" or not entry.executed_here:
             continue
@@ -49,25 +51,35 @@ def reconcile_jobs(
             continue
         if job in unspooled:
             log = _host_log(jobs, entry)
-            if log is None:
-                unknown.append(job)
+            if isinstance(log, str):
+                unknown[job] = log
                 continue
         else:
             log = store.get_bytes(entry.output_sha256)
         if job_failed(entry.status, log):
             failed.append(job)
     return JobDiagnostics(
-        receipts.jobs, receipts.failed, executions, failed, timeouts, unknown, sorted(unspooled)
+        receipts.jobs,
+        receipts.failed,
+        executions,
+        failed,
+        timeouts,
+        list(unknown),
+        sorted(unspooled),
+        unknown,
     )
 
 
-def _host_log(jobs: Path, entry: BrokerJournalEntry) -> bytes | None:
+def _host_log(jobs: Path, entry: BrokerJournalEntry) -> bytes | str:
     """An unspooled log is outside the store. Only its journal digest binds it to the job."""
     sid = entry.scheduler_job_id
     if not sid or not re.fullmatch(r"job-[0-9]+", sid):
-        return None
+        return "invalid_job_id"
     path = jobs / sid / "job.out"
-    if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
-        return None
-    data = read_produced(path)
-    return data if sha256_digest(data) == entry.output_sha256 else None
+    try:
+        if path.parent.is_symlink():
+            return "read_refused"
+        data = read_produced(path)
+    except (OnodaError, OSError):
+        return "read_refused"
+    return data if sha256_digest(data) == entry.output_sha256 else "digest_mismatch"

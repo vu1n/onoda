@@ -320,6 +320,14 @@ def _check_new_run(store: Store, run_id: str, variant_id: str) -> None:
         raise OnodaError(f"run {run_id} already exists")
 
 
+class MissingPiSpool(OnodaError):
+    def __init__(self, result: LaunchResult):
+        self.metrics = result.metrics
+        super().__init__(
+            f"pi exited {result.exit_code} before writing a spool: {result.stderr[-2000:]}"
+        )
+
+
 def _ingest_launch(
     store: Store,
     prepared: Launch,
@@ -334,9 +342,7 @@ def _ingest_launch(
 ) -> PiRun:
     """Ingest a finished launch's spool as `run_id`, against the broker journal if given."""
     if not (result.spool_dir / SPOOL_EVENTS).is_file():
-        raise OnodaError(
-            f"pi exited {result.exit_code} before writing a spool: {result.stderr[-2000:]}"
-        )
+        raise MissingPiSpool(result)
     # A case run's ingest call stays exactly as M3 made it (no `broker_journal` keyword).
     journal = {} if broker_journal is None else {"broker_journal": broker_journal}
     if fork is not None:

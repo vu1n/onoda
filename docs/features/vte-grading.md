@@ -99,3 +99,5 @@ end-to-end test assembles these inputs offline; the experiment runner is the liv
   include unspooled work. Host failures include parser failures. A completed unspooled
   job with missing or mismatched host output stays unclassified. Host-only logs never
   enter the agent store or the handoff. Diagnostics do not affect grading or screening.
+- For unclassified host-only logs, `host_unclassified_reasons` distinguishes an invalid job id,
+  refused or unavailable bytes, and a digest mismatch. Store integrity failures still abort.

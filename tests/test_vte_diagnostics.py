@@ -1,5 +1,7 @@
 """Synthetic launch, disconnect and memory-gap accounting evidence."""
 
+import json
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -81,11 +83,21 @@ def test_unspooled_host_work_does_not_become_a_receipt(tmp_path):
         for i, j in enumerate(journal, 1)
     )
     jobs = tmp_path / "jobs"
-    expected = JobDiagnostics(2, 2, 3, ["j0001", "j0003"], ["j0003"], ["j0004"], ["j0003", "j0004"])
+    expected = JobDiagnostics(
+        2,
+        2,
+        3,
+        ["j0001", "j0003"],
+        ["j0003"],
+        ["j0004"],
+        ["j0003", "j0004"],
+        {"j0004": "read_refused"},
+    )
     assert reconcile_jobs(store, "pi-run", entries, jobs) == expected
     log = jobs / entries[-1].scheduler_job_id / "job.out"
     log.parent.mkdir(parents=True)
     log.write_bytes(b"tampered synthetic log")
+    expected = replace(expected, host_unclassified_reasons={"j0004": "digest_mismatch"})
     assert reconcile_jobs(store, "pi-run", entries, jobs) == expected
     log.write_bytes(private)
     result = reconcile_jobs(store, "pi-run", entries, jobs)
@@ -93,10 +105,14 @@ def test_unspooled_host_work_does_not_become_a_receipt(tmp_path):
     assert result.host_unclassified_ids == []
     assert result.receipt_jobs == 2
     assert not store.has_object(sha256_digest(private))
+    (tmp_path / "another-link").hardlink_to(log)
+    refused = reconcile_jobs(store, "pi-run", entries, jobs)
+    assert refused.host_unclassified_ids == ["j0004"]
+    assert refused.host_unclassified_reasons == {"j0004": "read_refused"}
+    assert not store.has_object(sha256_digest(private))
 
 
 def test_cell_writes_private_diagnostics(tmp_path, monkeypatch):
-    import json
     import runpy
     from pathlib import Path
 
@@ -192,6 +208,7 @@ def test_cell_writes_private_diagnostics(tmp_path, monkeypatch):
         "host_failed_ids": ["j0002"],
         "host_timeout_ids": ["j0002"],
         "host_unclassified_ids": [],
+        "host_unclassified_reasons": {},
         "unspooled_ids": ["j0002"],
         "receipt_jobs": 1,
         "receipt_failures": 0,
@@ -202,44 +219,48 @@ def test_cell_writes_private_diagnostics(tmp_path, monkeypatch):
     assert "launch" not in json.loads((directory / "telemetry.json").read_text())
 
 
-def test_cli_preserves_launch_evidence_through_ingest(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("spooled", "kind"), [(True, "timeout"), (False, "timeout"), (False, "signal")]
+)
+def test_cli_preserves_launch_evidence_through_ingest(tmp_path, monkeypatch, capsys, spooled, kind):
     from onoda import cli
 
     script = tmp_path / "script.json"
     script.write_text('{"source":"synthetic","turns":[]}')
-    args = cli.build_parser().parse_args(
-        [
-            "pi",
-            "run-vte",
-            "synthetic",
-            "--variant",
-            "S0",
-            "--run-id",
-            "synthetic",
-            "--store",
-            str(tmp_path / "store"),
-            "--work-dir",
-            str(tmp_path / "work"),
-            "--script",
-            str(script),
-            "--timeout",
-            "1.25",
-        ]
-    )
+    argv = [
+        "pi",
+        "run-vte",
+        "synthetic",
+        "--variant",
+        "S0",
+        "--run-id",
+        "synthetic",
+        "--store",
+        str(tmp_path / "store"),
+        "--work-dir",
+        str(tmp_path / "work"),
+        "--script",
+        str(script),
+        "--timeout",
+        "1.25",
+    ]
     monkeypatch.setattr(cli, "_vte_case", lambda *args: None)
 
     def fake_run(store, case, **kwargs):
         assert kwargs["timeout_s"] == 1.25
-        (tmp_path / run.SPOOL_EVENTS).write_bytes(b"")
+        if spooled:
+            (tmp_path / run.SPOOL_EVENTS).write_bytes(b"")
         metrics = runtime.LaunchMetrics(
             1250000000,
             1300000000,
-            "timeout",
+            kind,
             broker_close_ns=40,
             reply_disconnects=1,
             deadline_monotonic_ns=1250000010,
         )
-        result = runtime.LaunchResult(-1, "", "private", tmp_path, tmp_path, True, metrics=metrics)
+        result = runtime.LaunchResult(
+            -1, "", "private", tmp_path, tmp_path, kind == "timeout", metrics=metrics
+        )
         ingest = SimpleNamespace(
             run_id="synthetic",
             status=None,
@@ -252,8 +273,13 @@ def test_cli_preserves_launch_evidence_through_ingest(tmp_path, monkeypatch):
         return run._ingest_launch(store, result, result, run_id="synthetic", task=None, config={})
 
     monkeypatch.setattr(run, "run_vte_case", fake_run)
-    summary = cli.cmd_pi_run_vte(args)
-    assert summary["launch"]["exit_kind"] == "timeout"
+    assert cli.main(argv) == (0 if spooled else 2)
+    captured = capsys.readouterr()
+    summary = json.loads(captured.out if spooled else captured.err)
+    if not spooled:
+        assert not captured.out
+        assert "before writing a spool" in summary["message"]
+    assert summary["launch"]["exit_kind"] == kind
     assert summary["launch"]["deadline_monotonic_ns"] == 1250000010
     assert summary["launch"]["reply_disconnects"] == 1
-    assert "private" not in str(summary)
+    assert "private" not in str(summary["launch"])
