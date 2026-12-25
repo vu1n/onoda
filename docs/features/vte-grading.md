@@ -17,6 +17,7 @@ paths:
   - "experiments/questdb/run_memory_gap.py"
   - "src/onoda/cli.py"
 entry:
+  - "src/onoda/adapters/pi/vte_diagnostics.py:trace_host_clock"
   - "src/onoda/adapters/pi/vte.py:evaluate_vte_claims"
   - "src/onoda/adapters/pi/vte.py:vte_report"
   - "src/onoda/adapters/pi/vte_audit.py"
@@ -62,7 +63,7 @@ end-to-end test assembles these inputs offline; the experiment runner is the liv
 | Submit and grade a claim, then report it | `uv run pytest tests/test_pi_vte_end_to_end.py::test_cli_run_evaluate_report` | JSON includes identity-based grade and per-arm report from a scripted run. |
 | Challenge state identity, units, missing irreps and process denominators | `uv run pytest tests/test_pi_vte_grading.py tests/test_vte_contract.py` | Unsupported claims gain no identity credit; absent evidence and zero/old accuracy denominators stay unresolved. |
 | Audit known-wrong claims and injected output | `uv run pytest tests/test_vte_grader_audit.py tests/test_pi_vte_faults.py` | Audit counts surviving mutations and the report keeps injected/no-trigger runs apart from clean arms. |
-| Reconcile synthetic host work and launch exits | `uv run pytest tests/test_vte_diagnostics.py` | Host-only failures stay outside agent receipts and disconnects remain independent of timeout. |
+| Reconcile synthetic host work and launch exits | `uv run pytest tests/test_vte_diagnostics.py` | Synthetic suspend intervals remain distinct from UTC clock changes. A failed Pi launch retains private timing evidence and host-only failures stay outside agent receipts. |
 
 ## Gotchas
 
@@ -90,6 +91,16 @@ end-to-end test assembles these inputs offline; the experiment runner is the liv
   Split isolation runs before evaluator reference access. Live runs require pinned ladder and
   memory inputs plus frozen caps and model; synthetic tasks with memory inputs still obey arm
   isolation. Sum abstentions per run and round Pi spend upward to whole microdollars.
+- Each live memory-gap cell writes private `host-clock.jsonl` around `run-vte`,
+  including failed launches. Match Pi session timestamps to `utc_ns` (Unix epoch)
+  and compare `monotonic_ns` within this host only. The trace samples at start,
+  about once per awake second and at end. A missing end leaves a partial trace.
+  `suspend_estimate_ns` measures cumulative elapsed minus awake clock deltas
+  on macOS and Linux. Unsupported clock pairs yield null. The reads are sequential,
+  so small signed differences can be sampling noise. Large jumps bracket possible
+  sleep intervals without identifying the cause of provider errors. UTC clock
+  adjustments do not enter the estimate. No raw messages or credentials go into
+  this file. It never affects scores, retries, promotion or handoff contents.
 - New memory-gap cells write private `diagnostics.json` beside telemetry. The four
   monotonic phase durations partition the measured cell wall time before diagnostics.
   Pi wait and broker shutdown are inside `run_vte`. The frozen report's `timed_out`

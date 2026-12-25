@@ -19,7 +19,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
-from onoda.adapters.pi.vte_diagnostics import reconcile_jobs  # noqa: E402
+from onoda.adapters.pi.vte_diagnostics import reconcile_jobs, trace_host_clock  # noqa: E402
 from onoda.adapters.pi.vte_experiment import (  # noqa: E402
     MemoryGapSpec,
     RunTelemetry,
@@ -198,7 +198,8 @@ def _run_cell(cell, out, work_prefix, args, spec, orca, mpi, per_run_cap):
     for doc in cell.memory_files:
         cmd.extend(("--doc", str(ROOT / doc)))
     started = time.monotonic_ns()
-    run = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, check=False)
+    with trace_host_clock(directory / "host-clock.jsonl"):
+        run = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, check=False)
     ran = time.monotonic_ns()
     (directory / "run.json").write_text(run.stdout)
     (directory / "run.err").write_text(run.stderr)

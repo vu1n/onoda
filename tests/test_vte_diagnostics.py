@@ -112,7 +112,8 @@ def test_unspooled_host_work_does_not_become_a_receipt(tmp_path):
     assert not store.has_object(sha256_digest(private))
 
 
-def test_cell_writes_private_diagnostics(tmp_path, monkeypatch):
+@pytest.fixture
+def memory_cell():
     import runpy
     from pathlib import Path
 
@@ -125,6 +126,11 @@ def test_cell_writes_private_diagnostics(tmp_path, monkeypatch):
     args = SimpleNamespace(
         provider="synthetic", model="test", credential_env="TEST", max_requests=1
     )
+    return cell_run, spec, cell, args
+
+
+def test_cell_writes_private_diagnostics(tmp_path, monkeypatch, memory_cell):
+    cell_run, spec, cell, args = memory_cell
     metrics = {
         "timeout_ns": 7200000000000,
         "deadline_monotonic_ns": 7200000000010,
@@ -196,6 +202,9 @@ def test_cell_writes_private_diagnostics(tmp_path, monkeypatch):
     meta, _, _ = cell_run(cell, tmp_path, tmp_path.name, args, spec, "unused", "unused", "1")
     directory = tmp_path / "runs" / cell.run_id
     result = json.loads((directory / "diagnostics.json").read_text())
+    trace = [json.loads(s) for s in (directory / "host-clock.jsonl").read_text().splitlines()]
+    assert trace[0]["phase"] == "start" and trace[-1]["phase"] == "end"
+    assert all(r["schema"] == "onoda.host-clock/1" for r in trace)
     assert result["launch"] == metrics
     assert result["phase_ns"] == {
         "run_vte": 2000000000,
@@ -303,3 +312,77 @@ def test_cli_preserves_launch_evidence_through_ingest(tmp_path, monkeypatch, cap
     assert summary["launch"]["deadline_monotonic_ns"] == 1250000010
     assert summary["launch"]["reply_disconnects"] == 1
     assert "private" not in str(summary["launch"])
+
+
+@pytest.mark.parametrize(
+    ("platform", "clock_names"),
+    [
+        ("darwin", ("CLOCK_MONOTONIC_RAW", "CLOCK_UPTIME_RAW")),
+        ("linux", ("CLOCK_BOOTTIME", "CLOCK_MONOTONIC")),
+    ],
+)
+def test_host_trace_uses_paired_clocks_despite_utc_step(
+    tmp_path, monkeypatch, platform, clock_names
+):
+    from onoda.adapters.pi import vte_diagnostics as diag
+
+    done = iter([False, True])
+    stop = SimpleNamespace(wait=lambda seconds: next(done), set=lambda: None)
+    wall = iter([1000, 999, 2000])
+    awake = iter([10, 20, 30])
+    elapsed = iter([15, 25, 900_000_000_035])
+    ticks = iter([20, 30, 40])
+    clock = SimpleNamespace(
+        **{clock_names[0]: elapsed, clock_names[1]: awake},
+        clock_gettime_ns=next,
+        monotonic_ns=lambda: next(ticks),
+        time_ns=lambda: next(wall),
+    )
+    monkeypatch.setattr(diag, "time", clock)
+    monkeypatch.setattr(diag, "sys", SimpleNamespace(platform=platform))
+    path = tmp_path / "host-clock.jsonl"
+    monkeypatch.setattr(diag, "Event", lambda: stop)
+    with diag.trace_host_clock(path):
+        pass
+    rows = [json.loads(s) for s in path.read_text().splitlines()]
+    assert [r["phase"] for r in rows] == ["start", "sample", "end"]
+    assert [r["utc_ns"] for r in rows] == [1000, 999, 2000]
+    assert [r["monotonic_ns"] for r in rows] == [20, 30, 40]
+    assert [r["suspend_estimate_ns"] for r in rows] == [0, 0, 900_000_000_000]
+    assert rows[0]["elapsed_clock"] == clock_names[0]
+    assert rows[0]["awake_clock"] == clock_names[1]
+    assert path.stat().st_mode & 0o077 == 0
+
+
+def test_unknown_host_clock_is_not_zero_sleep(tmp_path, monkeypatch):
+    from onoda.adapters.pi import vte_diagnostics as diag
+
+    monkeypatch.setattr(diag, "sys", SimpleNamespace(platform="unsupported"))
+    path = tmp_path / "host-clock.jsonl"
+    with pytest.raises(RuntimeError, match="synthetic"):
+        with diag.trace_host_clock(path):
+            raise RuntimeError("synthetic")
+    rows = [json.loads(s) for s in path.read_text().splitlines()]
+    assert rows[0]["phase"] == "start" and rows[-1]["phase"] == "end"
+    assert all(r["suspend_estimate_ns"] is None for r in rows)
+
+
+def test_host_clock_does_not_hide_failed_run_vte(tmp_path, monkeypatch, memory_cell):
+    run_cell, spec, cell, args = memory_cell
+    directory = tmp_path / "runs" / cell.run_id
+    trace = directory / "host-clock.jsonl"
+    calls = []
+
+    def fail(command, **kwargs):
+        calls.append(command[4])
+        assert json.loads(trace.read_text().splitlines()[0])["phase"] == "start"
+        return SimpleNamespace(returncode=2, stdout="", stderr="private failure")
+
+    monkeypatch.setitem(run_cell.__globals__, "subprocess", SimpleNamespace(run=fail))
+    with pytest.raises(RuntimeError, match="run-vte failed"):
+        run_cell(cell, tmp_path, tmp_path.name, args, spec, "unused", "unused", "1")
+    assert calls == ["run-vte"]
+    assert json.loads(trace.read_text().splitlines()[-1])["phase"] == "end"
+    assert "private failure" not in trace.read_text()
+    assert (directory / "run.err").read_text() == "private failure"
+    assert not (directory / "telemetry.json").exists()

@@ -1,8 +1,16 @@
 """Private memory-gap diagnostics, independent of experiment grading."""
 
+import json
+import os
 import re
+import sys
+import time
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Event
 
 from onoda.adapters.pi.vte import job_failed, vte_job_counts
 from onoda.canonical import sha256_digest
@@ -10,6 +18,59 @@ from onoda.errors import OnodaError
 from onoda.science.orca_broker import BrokerJournalEntry
 from onoda.science.orca_local import read_produced
 from onoda.store import Store
+
+
+@contextmanager
+def trace_host_clock(path: Path) -> Iterator[None]:
+    """Keep host clock evidence outside the signed Pi spool and public handoff."""
+    # Darwin MONOTONIC_RAW advances during sleep. Linux MONOTONIC_RAW does not.
+    elapsed, awake = {
+        "darwin": ("CLOCK_MONOTONIC_RAW", "CLOCK_UPTIME_RAW"),
+        "linux": ("CLOCK_BOOTTIME", "CLOCK_MONOTONIC"),
+    }.get(sys.platform, (None, None))
+    if not (elapsed and awake and hasattr(time, elapsed) and hasattr(time, awake)):
+        elapsed = awake = None
+    stop = Event()
+    origin: int | None = None
+
+    def sample(phase: str) -> None:
+        nonlocal origin
+        utc_ns = time.time_ns()
+        mono_ns = time.monotonic_ns()
+        estimate = None
+        if elapsed and awake:
+            offset = time.clock_gettime_ns(getattr(time, elapsed)) - time.clock_gettime_ns(
+                getattr(time, awake)
+            )
+            if origin is None:
+                origin = offset
+            estimate = offset - origin
+        row = {
+            "schema": "onoda.host-clock/1",
+            "phase": phase,
+            "utc_ns": utc_ns,
+            "monotonic_ns": mono_ns,
+            "elapsed_clock": elapsed,
+            "awake_clock": awake,
+            "suspend_estimate_ns": estimate,
+        }
+        stream.write(json.dumps(row) + "\n")
+        stream.flush()
+
+    def monitor() -> None:
+        while not stop.wait(1):
+            sample("sample")
+
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as stream, ThreadPoolExecutor(max_workers=1) as pool:
+        sample("start")
+        worker = pool.submit(monitor)
+        try:
+            yield
+        finally:
+            stop.set()
+            worker.result()
+            sample("end")
 
 
 @dataclass(frozen=True)
