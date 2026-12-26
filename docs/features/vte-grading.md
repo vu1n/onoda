@@ -1,6 +1,8 @@
 ---
 id: vte-grading
 paths:
+  - "src/onoda/study_ledger.py"
+  - "tests/test_study_ledger.py"
   - "src/onoda/adapters/pi/vte_diagnostics.py"
   - "src/onoda/science/vte.py"
   - "src/onoda/adapters/pi/vte.py"
@@ -17,6 +19,7 @@ paths:
   - "experiments/questdb/run_memory_gap.py"
   - "src/onoda/cli.py"
 entry:
+  - "src/onoda/study_ledger.py:StudyLedger"
   - "src/onoda/adapters/pi/vte_diagnostics.py:trace_host_clock"
   - "src/onoda/adapters/pi/vte.py:evaluate_vte_claims"
   - "src/onoda/adapters/pi/vte.py:vte_report"
@@ -26,6 +29,7 @@ entry:
   - "src/onoda/huddles.py:build_wade_outcomes_export"
   - "src/onoda/adapters/pi/vte_experiment.py:aggregate_memory_gap_experiment"
 tests:
+  - "tests/test_study_ledger.py"
   - "tests/test_vte_diagnostics.py"
   - "tests/test_pi_vte_grading.py"
   - "tests/test_pi_vte_end_to_end.py"
@@ -112,3 +116,25 @@ end-to-end test assembles these inputs offline; the experiment runner is the liv
   enter the agent store or the handoff. Diagnostics do not affect grading or screening.
 - For unclassified host-only logs, `host_unclassified_reasons` distinguishes an invalid job id,
   refused or unavailable bytes, and a digest mismatch. Store integrity failures still abort.
+
+
+## Offline study ledger
+
+Use a private SQLite file and a separately recorded digest of the exact report bytes.
+
+```sh
+uv run python -m onoda.study_ledger ledger.db memory-gap-report.json --digest "sha256:$HEX"
+```
+
+Repeat with `--status` to inspect delivered receipts. To simulate partial delivery, call
+`StudyLedger(database, raw_report_bytes, expected_digest).replay(receipts)` with any
+subset of the instance's `.receipts`. Reopen with the same inputs after a restart.
+Each transaction verifies stored and incoming receipts against the pinned report.
+Conflicts or foreign receipts roll back the entire delivery. Duplicate receipts are inert.
+
+Only original attempts on the frozen M0/M1 development schedule are supported. Both
+roles are reconstructed from the same report. Reviewed counts measure receipt coverage.
+A report pin identifies bytes and does not authenticate their origin. Retain the original
+report for replay. The database stores identifiers and digests only. Reported cost can
+include estimates and stays null until all reported runs have priced worker receipts.
+Even a complete replay cannot authorize dispatch, screening, promotion or scientific claims.
