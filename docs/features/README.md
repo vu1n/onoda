@@ -36,6 +36,7 @@ may apply. `scripts/demo.sh` drives the cross-feature CLI journey in disposable 
 | [Scientific cases](scientific-cases.md) | Ingest pinned ORCA output, parse/evaluate states and check source evidence packets. |
 | [Pi runs](pi-runs.md) | Run, grade, replay and fork pinned Pi variants with recorded context. |
 | [ORCA broker](orca-broker.md) | Submit confined jobs, cache/replay them and audit opt-in fault injection. |
+| [VTE claim review](vte-claim-review.md) | Check reported energies against worker logs offline. |
 | [VTE grading](vte-grading.md) | Match cited claims by identity and report accuracy and process metrics. |
 | [RLM](rlm.md) | Execute Python cells, record recursive child runs and commit portable state. |
 | [Optimization](optimization.md) | Compare ablations, search candidates and enforce promotion gates. |
