@@ -18,3 +18,9 @@ Runner e3744cdecc5f36c2afcbeb0d5c485dc6ada759c5, DeepSeek V4 Flash via OpenRoute
 With the private snapshot, run `python3 verify.py /path/to/snapshot/source > rebuilt.csv` and `cmp cells.csv rebuilt.csv`. The verifier checks both report digests before projecting the run fields. The private inventory SHA-256 is `d3b9fd14f3709d8f9dafe22ca0eaaba24969a97e22412532205d081f4c10394a`. It covers 29,475 files including the local runner copies and raw stores. External dependencies are excluded.
 
 To build from the repository source, copy this issue directory to a clean temporary directory. Set NOTE_FONTS to a local @fontsource directory with archivo, source-serif-4 and ibm-plex-mono. Set NODE_PATH to the node_modules directory containing Playwright and install its Chromium browser. Run `python3 make.py` and `node render.cjs` there.
+
+## Interactive edition
+
+Try the grading controls with illustrative values, compare all 16 observed pairs, and switch between molecules to see how total solver time changes. The optional leave-one-pair-out view is a post hoc sensitivity check. It leaves both official decisions unchanged. The printable version remains a one-page summary.
+
+The project document includes a route previously used for ketene. This matters when interpreting the four ketene wins at 24 jobs. Check the frozen document in experiments/questdb/memory/memory-project.md and the shared instructions in experiments/questdb/ladder-from-paper.md. The next experiment should separate molecule familiarity from general guidance.
