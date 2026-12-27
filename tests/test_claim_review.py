@@ -91,3 +91,19 @@ def test_spin_irrep_and_method_must_be_comparable():
         False,
     )
     assert review_claim(report(state()), {"j0001": casscf})[0].status == "inconclusive"
+
+
+@pytest.mark.parametrize("root", [b"ROOT 0, MULT 3", b"ROOT 1, MULT 1"])
+def test_wrong_energy_origin_warns_even_when_number_is_printed(root):
+    output = OUTPUT.replace(b"ROOT 0, MULT 1", root)
+    advice = review_claim(report(state()), {"j0001": VteJob(output, True, False)})
+    assert advice == (ClaimAdvice("claim.01", "j0001", "inconclusive", "wrong_reference_root"),)
+    assert "ROOT 0, MULT 1" in advice[0].warning
+
+
+def test_unrelated_root_text_does_not_trigger_warning():
+    echo = b"|   1> LOWEST ROOT (ROOT 0, MULT 3, IRREP A1) = 0\n"
+    job = VteJob(echo + OUTPUT, True, False)
+    advice = review_claim(report(state()), {"j0001": job})
+    assert advice[0].status == "match"
+    assert advice[0].warning is None

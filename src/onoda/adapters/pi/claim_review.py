@@ -19,6 +19,16 @@ class ClaimAdvice:
     reason: str
     printed_ev: tuple[str, ...] = ()
 
+    @property
+    def warning(self) -> str | None:
+        if self.reason == "wrong_reference_root":
+            return (
+                f"{self.claim_id} cites {self.job_id}, which has a transition table "
+                "with the wrong energy origin. Cite a calculation referenced to "
+                "ROOT 0, MULT 1 (singlet ground state), or abstain."
+            )
+        return None
+
 
 def review_claim(claim: VteClaim | None, jobs: Mapping[str, VteJob]) -> tuple[ClaimAdvice, ...]:
     """Check each state against its own run's worker receipts. Parse each cited job once.
@@ -42,6 +52,14 @@ def review_claim(claim: VteClaim | None, jobs: Mapping[str, VteJob]) -> tuple[Cl
         if job_id not in parsed:
             parsed[job_id] = parse_orca_output(job.output)
         obs = parsed[job_id]
+        if obs.termination == "normal" and any(
+            p.field == "mr_states"
+            and p.state == "unresolved"
+            and p.evidence is not None
+            and p.evidence.text.lstrip().startswith("LOWEST ROOT (")
+            for p in obs.problems
+        ):
+            return ClaimAdvice(key, job_id, "inconclusive", "wrong_reference_root")
         if obs.termination != "normal" or any(
             p.field in {"mr_states", "casscf_converged"} for p in obs.problems
         ):

@@ -40,3 +40,7 @@ cache hits, synthetic mutations and incomplete evidence.
   supply a printed transition. An explicitly printed zero can match.
 - Missing jobs, inconsistent provenance, stand-ins, damaged listings and absent
   comparable transitions are inconclusive. Store integrity errors still propagate.
+- An unresolved LOWEST ROOT diagnostic on a normally terminated job gives
+  `wrong_reference_root`. Its `warning` suggests a calculation referenced to
+  ROOT 0, MULT 1 or abstention. A triplet target is valid when measured from the
+  singlet ground state. The advisory stays inconclusive and never changes a grade.
